@@ -25,7 +25,13 @@ class _AuthScreenState extends State<AuthScreen> {
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(Repo.error(e))));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 30),
+            showCloseIcon: true,
+            content: Text(Repo.error(e)),
+          ),
+        );
       }
     }
     if (mounted) setState(() => _busy = false);
