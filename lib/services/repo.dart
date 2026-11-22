@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 final sb = Supabase.instance.client;
@@ -12,7 +11,6 @@ class Repo {
 
   static Future<void> logout() => sb.auth.signOut();
 
-  /// role: 'parent' أو 'child'. الملف الشخصي (والعائلة لولي الأمر) يُنشآن بـ Trigger في القاعدة.
   static Future<void> register(String name, String email, String pass, String role) async {
     final r = await sb.auth.signUp(
         email: email.trim(), password: pass, data: {'name': name.trim(), 'role': role});
@@ -54,17 +52,15 @@ class Repo {
 
   static String error(Object e) {
     if (e is String) return e;
-    if (e is SocketException) return 'لا يوجد اتصال بالإنترنت';
     if (e is AuthException) {
       final m = e.message.toLowerCase();
       if (m.contains('invalid login')) return 'البريد أو كلمة المرور غير صحيحة';
       if (m.contains('already registered')) return 'هذا البريد مسجّل من قبل';
       if (m.contains('password should')) return 'كلمة المرور ضعيفة (6 أحرف على الأقل)';
-      if (m.contains('valid email') || m.contains('invalid email')) {
-        return 'البريد الإلكتروني غير صالح';
-      }
-      if (m.contains('rate limit')) return 'محاولات كثيرة، حاول لاحقاً';
+      if (m.contains('not confirmed')) return 'البريد غير مؤكَّد';
+      return 'خطأ دخول: ${e.message}';
     }
-    return 'حدث خطأ، حاول مرة أخرى';
+    final t = e.toString();
+    return 'خطأ: ${t.length > 220 ? t.substring(0, 220) : t}';
   }
 }
