@@ -15,6 +15,7 @@ class ChildHome extends StatefulWidget {
 class _ChildHomeState extends State<ChildHome> {
   final _code = TextEditingController();
   bool _busy = false;
+  bool _syncing = false;
   String _status = 'اضغط «تفعيل المتابعة» لبدء المتابعة';
   bool _ok = false;
   List<Map<String, Object?>> _events = [];
@@ -25,8 +26,8 @@ class _ChildHomeState extends State<ChildHome> {
   @override
   void initState() {
     super.initState();
-    _loadEvents();
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _loadEvents());
+    _sync();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _sync());
   }
 
   @override
@@ -40,6 +41,25 @@ class _ChildHomeState extends State<ChildHome> {
       final e = await LocalDb.events();
       if (mounted) setState(() => _events = e);
     } catch (_) {}
+  }
+
+  /// يرسل الأحداث غير المُزامَنة للسيرفر؛ وبدون إنترنت تبقى محفوظة محلياً وتعاد المحاولة لاحقاً.
+  Future<void> _sync() async {
+    if (_syncing) return;
+    _syncing = true;
+    try {
+      if (_fid != null) {
+        final pending = await LocalDb.unsynced();
+        if (pending.isNotEmpty) {
+          final done = await Repo.syncEvents(pending);
+          await LocalDb.markSynced(done);
+        }
+      }
+    } catch (_) {
+      // لا يوجد اتصال: سنحاول مجدداً
+    }
+    _syncing = false;
+    await _loadEvents();
   }
 
   Future<void> _start() async {
@@ -88,44 +108,51 @@ class _ChildHomeState extends State<ChildHome> {
         body: _fid == null ? _joinView() : _linkedView(),
       );
 
-  Widget _linkedView() => ListView(padding: const EdgeInsets.all(16), children: [
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(children: [
-                Icon(_ok ? Icons.verified_user : Icons.warning_amber,
-                    color: _ok ? Colors.green : Colors.orange),
-                const SizedBox(width: 8),
-                Expanded(child: Text(_status)),
-              ]),
-              const SizedBox(height: 8),
-              const Text(
-                  'ولي أمرك يتابع وصولك ومغادرتك للأماكن المحددة فقط، ولا يرى موقعك في أي وقت آخر.',
-                  style: TextStyle(fontSize: 12)),
-              const SizedBox(height: 8),
-              Wrap(spacing: 8, children: [
-                FilledButton(onPressed: _start, child: const Text('تفعيل المتابعة')),
-                OutlinedButton(onPressed: openAppSettings, child: const Text('فتح الإعدادات')),
-              ]),
+  Widget _linkedView() {
+    final pending = _events.where((e) => e['synced'] == 0).length;
+    return ListView(padding: const EdgeInsets.all(16), children: [
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Icon(_ok ? Icons.verified_user : Icons.warning_amber,
+                  color: _ok ? Colors.green : Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(child: Text(_status)),
             ]),
-          ),
+            const SizedBox(height: 8),
+            Text(pending == 0 ? 'المزامنة: كل الأحداث وصلت لولي الأمر' : 'المزامنة: $pending حدث بانتظار الإنترنت',
+                style: const TextStyle(fontSize: 12)),
+            const SizedBox(height: 4),
+            const Text(
+                'ولي أمرك يتابع وصولك ومغادرتك للأماكن المحددة فقط، ولا يرى موقعك في أي وقت آخر.',
+                style: TextStyle(fontSize: 12)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, children: [
+              FilledButton(onPressed: _start, child: const Text('تفعيل المتابعة')),
+              OutlinedButton(onPressed: openAppSettings, child: const Text('فتح الإعدادات')),
+            ]),
+          ]),
         ),
-        const SizedBox(height: 12),
-        const Text('سجل حركتك', style: TextStyle(fontWeight: FontWeight.bold)),
-        if (_events.isEmpty)
-          const Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('لا توجد أحداث بعد. تظهر هنا عند دخولك أو خروجك من مكان محدد.')),
-        for (final e in _events)
-          ListTile(
-            leading: Icon(e['type'] == 'ENTER' ? Icons.login : Icons.logout,
-                color: e['type'] == 'ENTER' ? Colors.green : Colors.red),
-            title: Text('${e['type'] == 'ENTER' ? 'وصلت إلى' : 'غادرت'} ${e['place_name']}'),
-            subtitle: Text((e['at'] as String).substring(0, 16).replaceFirst('T', ' ')),
-            trailing: const Text('محفوظ محلياً', style: TextStyle(fontSize: 11)),
-          ),
-      ]);
+      ),
+      const SizedBox(height: 12),
+      const Text('سجل حركتك', style: TextStyle(fontWeight: FontWeight.bold)),
+      if (_events.isEmpty)
+        const Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('لا توجد أحداث بعد. تظهر هنا عند دخولك أو خروجك من مكان محدد.')),
+      for (final e in _events)
+        ListTile(
+          leading: Icon(e['type'] == 'ENTER' ? Icons.login : Icons.logout,
+              color: e['type'] == 'ENTER' ? Colors.green : Colors.red),
+          title: Text('${e['type'] == 'ENTER' ? 'وصلت إلى' : 'غادرت'} ${e['place_name']}'),
+          subtitle: Text((e['at'] as String).substring(0, 16).replaceFirst('T', ' ')),
+          trailing: Text(e['synced'] == 1 ? 'تمت المزامنة' : 'محفوظ محلياً',
+              style: const TextStyle(fontSize: 11)),
+        ),
+    ]);
+  }
 
   Widget _joinView() => Padding(
         padding: const EdgeInsets.all(24),
