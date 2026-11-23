@@ -15,9 +15,8 @@ class ChildHome extends StatefulWidget {
 class _ChildHomeState extends State<ChildHome> {
   final _code = TextEditingController();
   bool _busy = false;
-  String _status = 'لم تُفعَّل المتابعة بعد';
+  String _status = 'اضغط «تفعيل المتابعة» لبدء المتابعة';
   bool _ok = false;
-  int _places = 0;
   List<Map<String, Object?>> _events = [];
   Timer? _timer;
 
@@ -28,13 +27,6 @@ class _ChildHomeState extends State<ChildHome> {
     super.initState();
     _loadEvents();
     _timer = Timer.periodic(const Duration(seconds: 5), (_) => _loadEvents());
-    if (_fid != null) _start();
-  }
-
-  @override
-  void didUpdateWidget(ChildHome old) {
-    super.didUpdateWidget(old);
-    if (old.user['family_id'] == null && _fid != null) _start();
   }
 
   @override
@@ -44,36 +36,35 @@ class _ChildHomeState extends State<ChildHome> {
   }
 
   Future<void> _loadEvents() async {
-    final e = await LocalDb.events();
-    if (mounted) setState(() => _events = e);
+    try {
+      final e = await LocalDb.events();
+      if (mounted) setState(() => _events = e);
+    } catch (_) {}
   }
 
   Future<void> _start() async {
     final fid = _fid;
     if (fid == null) return;
     setState(() => _status = 'جاري تفعيل المتابعة...');
-    List<Map<String, dynamic>> places;
     try {
-      places = await Repo.fetchLocations(fid);
-    } catch (_) {
+      final places = await Repo.fetchLocations(fid);
+      final err = await GeoService.start(places);
+      if (!mounted) return;
+      setState(() {
+        _ok = err == null;
+        _status = err ??
+            (places.isEmpty
+                ? 'المتابعة مفعّلة، لكن ولي الأمر لم يضف مواقع بعد'
+                : 'المتابعة مفعّلة على ${places.length} موقع');
+      });
+    } catch (e) {
       if (mounted) {
         setState(() {
           _ok = false;
-          _status = 'تعذر جلب المواقع، تأكد من الإنترنت ثم اضغط تحديث';
+          _status = 'تعذر التفعيل: $e';
         });
       }
-      return;
     }
-    final err = await GeoService.start(places);
-    if (!mounted) return;
-    setState(() {
-      _places = places.length;
-      _ok = err == null;
-      _status = err ??
-          (places.isEmpty
-              ? 'المتابعة مفعّلة، لكن ولي الأمر لم يضف مواقع بعد'
-              : 'المتابعة مفعّلة على ${places.length} موقع');
-    });
   }
 
   Future<void> _join() async {
@@ -114,8 +105,8 @@ class _ChildHomeState extends State<ChildHome> {
                   style: TextStyle(fontSize: 12)),
               const SizedBox(height: 8),
               Wrap(spacing: 8, children: [
-                FilledButton.tonal(onPressed: _start, child: const Text('تحديث المواقع')),
-                if (!_ok) OutlinedButton(onPressed: openAppSettings, child: const Text('فتح الإعدادات')),
+                FilledButton(onPressed: _start, child: const Text('تفعيل المتابعة')),
+                OutlinedButton(onPressed: openAppSettings, child: const Text('فتح الإعدادات')),
               ]),
             ]),
           ),
