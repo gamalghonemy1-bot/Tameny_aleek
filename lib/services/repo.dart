@@ -19,7 +19,6 @@ class Repo {
     }
   }
 
-  /// قراءة الملف الشخصي عبر دالة آمنة، وأي مشكلة تظهر على الشاشة (v4)
   static Stream<Map<String, dynamic>?> profile(String id) async* {
     while (true) {
       try {
@@ -49,6 +48,37 @@ class Repo {
     }
   }
 
+  // ---------- المواقع الآمنة ----------
+  static Future<List<Map<String, dynamic>>> fetchLocations(String fid) async =>
+      List<Map<String, dynamic>>.from(
+          await sb.from('safe_locations').select().eq('family_id', fid).order('created_at'));
+
+  static Stream<List<Map<String, dynamic>>> locations(String fid) async* {
+    while (true) {
+      try {
+        yield await fetchLocations(fid);
+      } catch (_) {
+        yield [];
+      }
+      await Future.delayed(const Duration(seconds: 3));
+    }
+  }
+
+  static Future<void> addLocation(String fid, String name, String type, double lat,
+          double lng, int radius) =>
+      sb.from('safe_locations').insert({
+        'family_id': fid,
+        'name': name,
+        'type': type,
+        'lat': lat,
+        'lng': lng,
+        'radius_m': radius,
+      });
+
+  static Future<void> deleteLocation(String id) =>
+      sb.from('safe_locations').delete().eq('id', id);
+
+  // ---------- الربط ----------
   static Future<String> createPairingCode() async =>
       (await sb.rpc('create_pairing_code')) as String;
 
