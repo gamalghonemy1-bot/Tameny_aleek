@@ -44,8 +44,15 @@ jobs:
           open(p, 'w', encoding='utf-8').write(s)
           PY
       - run: flutter pub get
-      - run: flutter build apk --release
+      - name: Build release (no shrink)
+        run: flutter build apk --release --no-shrink
       - uses: actions/upload-artifact@v4
         with:
           name: tammeny-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+      - name: Build debug
+        run: flutter build apk --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tammeny-debug
+          path: build/app/outputs/flutter-apk/app-debug.apk
