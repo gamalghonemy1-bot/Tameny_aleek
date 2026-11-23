@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -7,12 +8,24 @@ import 'screens/child_home.dart';
 import 'screens/parent_home.dart';
 import 'services/repo.dart';
 
-const appVersion = 'v3';
+const appVersion = 'v5';
+
+/// آخر أخطاء حدثت في التطبيق (تظهر في شريط أحمر أسفل الشاشة)
+final appErrors = ValueNotifier<String>('');
+
+void _log(Object e) {
+  var t = '$e\n${appErrors.value}';
+  if (t.length > 700) t = t.substring(0, 700);
+  appErrors.value = t;
+}
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  await Supabase.initialize(url: supabaseUrl, anonKey: supabaseAnonKey);
-  runApp(const TammenyApp());
+  runZonedGuarded(() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    FlutterError.onError = (d) => _log(d.exception);
+    await Supabase.initialize(url: supabaseUrl, anonKey: supabaseAnonKey);
+    runApp(const TammenyApp());
+  }, (e, s) => _log(e));
 }
 
 class TammenyApp extends StatelessWidget {
@@ -29,6 +42,33 @@ class TammenyApp extends StatelessWidget {
           GlobalCupertinoLocalizations.delegate,
         ],
         theme: ThemeData(colorSchemeSeed: const Color(0xFF2E9E8F), useMaterial3: true),
+        builder: (context, child) => Stack(children: [
+          child!,
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: ValueListenableBuilder<String>(
+              valueListenable: appErrors,
+              builder: (_, v, __) => v.isEmpty
+                  ? const SizedBox.shrink()
+                  : Material(
+                      color: Colors.red.shade900,
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Row(children: [
+                          Expanded(
+                              child: SelectableText(v,
+                                  style: const TextStyle(color: Colors.white, fontSize: 11))),
+                          IconButton(
+                              icon: const Icon(Icons.close, color: Colors.white),
+                              onPressed: () => appErrors.value = ''),
+                        ]),
+                      ),
+                    ),
+            ),
+          ),
+        ]),
         home: const Gate(),
       );
 }
