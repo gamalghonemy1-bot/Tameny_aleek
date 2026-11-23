@@ -1,23 +1,73 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/repo.dart';
+import 'events_screen.dart';
 import 'locations_screen.dart';
 
-class ParentHome extends StatelessWidget {
+class ParentHome extends StatefulWidget {
   final Map<String, dynamic> user;
   const ParentHome({super.key, required this.user});
+  @override
+  State<ParentHome> createState() => _ParentHomeState();
+}
 
-  Future<void> _addChild(BuildContext context) async {
+class _ParentHomeState extends State<ParentHome> {
+  final _seen = <String>{};
+  bool _first = true;
+  Timer? _timer;
+
+  String get _fid => widget.user['family_id'] as String;
+
+  @override
+  void initState() {
+    super.initState();
+    _check();
+    _timer = Timer.periodic(const Duration(seconds: 8), (_) => _check());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  /// يفحص الأحداث الجديدة ويعرض تنبيهاً داخل التطبيق
+  Future<void> _check() async {
+    try {
+      final list = await Repo.fetchEvents(_fid, limit: 20);
+      final fresh = [for (final e in list) if (!_seen.contains(e['id'])) e];
+      for (final e in list) {
+        _seen.add(e['id'] as String);
+      }
+      if (_first) {
+        _first = false;
+        return;
+      }
+      if (!mounted) return;
+      for (final e in fresh.reversed) {
+        HapticFeedback.heavyImpact();
+        SystemSound.play(SystemSoundType.alert);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          duration: const Duration(seconds: 8),
+          showCloseIcon: true,
+          content: Text(eventText(e), style: const TextStyle(fontSize: 16)),
+        ));
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _addChild() async {
     String code;
     try {
       code = await Repo.createPairingCode();
     } catch (e) {
-      if (context.mounted) {
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(Repo.error(e))));
       }
       return;
     }
-    if (!context.mounted) return;
+    if (!mounted) return;
     showDialog(
       context: context,
       builder: (_) => AlertDialog(
@@ -39,7 +89,7 @@ class ParentHome extends StatelessWidget {
     );
   }
 
-  Future<void> _unlink(BuildContext context, String childId, String name) async {
+  Future<void> _unlink(String childId, String name) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
@@ -56,26 +106,30 @@ class ParentHome extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
-          title: Text('أهلاً ${user['name']}'),
+          title: Text('أهلاً ${widget.user['name']}'),
           actions: [
+            IconButton(
+              tooltip: 'سجل الوصول والمغادرة',
+              icon: const Icon(Icons.history),
+              onPressed: () => Navigator.push(
+                  context, MaterialPageRoute(builder: (_) => EventsScreen(fid: _fid))),
+            ),
             IconButton(
               tooltip: 'المواقع الآمنة',
               icon: const Icon(Icons.place),
               onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (_) => LocationsScreen(fid: user['family_id'] as String))),
+                  context, MaterialPageRoute(builder: (_) => LocationsScreen(fid: _fid))),
             ),
             IconButton(icon: const Icon(Icons.logout), onPressed: Repo.logout),
           ],
         ),
         floatingActionButton: FloatingActionButton.extended(
-          onPressed: () => _addChild(context),
+          onPressed: _addChild,
           icon: const Icon(Icons.person_add),
           label: const Text('إضافة ابن'),
         ),
         body: StreamBuilder<List<Map<String, dynamic>>>(
-          stream: Repo.children(user['family_id'] as String),
+          stream: Repo.children(_fid),
           builder: (_, snap) {
             final rows = snap.data ?? [];
             if (rows.isEmpty) {
@@ -94,7 +148,7 @@ class ParentHome extends StatelessWidget {
                   subtitle: const Text('مرتبط'),
                   trailing: IconButton(
                     icon: const Icon(Icons.link_off),
-                    onPressed: () => _unlink(context, c['child_id'], c['name']),
+                    onPressed: () => _unlink(c['child_id'], c['name']),
                   ),
                 ),
             ]);
