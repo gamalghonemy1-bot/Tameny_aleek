@@ -17,10 +17,32 @@ jobs:
           channel: stable
           cache: true
       - run: flutter create --org com.tammeny --platforms=android,ios .
-      - name: Add INTERNET permission
-        run: sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' android/app/src/main/AndroidManifest.xml
-      - name: Set app name
-        run: sed -i 's#android:label="[^"]*"#android:label="طمني عليك"#' android/app/src/main/AndroidManifest.xml
+      - name: Configure Android manifest
+        run: |
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+          perms = """<uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+              <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              """
+          comps = """<receiver android:name="com.chunkytofustudios.native_geofence.receivers.NativeGeofenceBroadcastReceiver" android:exported="true"/>
+                  <receiver android:name="com.chunkytofustudios.native_geofence.receivers.NativeGeofenceRebootBroadcastReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+                  <service android:name="com.chunkytofustudios.native_geofence.NativeGeofenceForegroundService" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true"/>
+              """
+          s = s.replace('<application', perms + '<application', 1)
+          s = s.replace('</application>', comps + '</application>', 1)
+          import re
+          s = re.sub(r'android:label="[^"]*"', 'android:label="طمني عليك"', s, count=1)
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
