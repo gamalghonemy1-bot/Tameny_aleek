@@ -19,16 +19,29 @@ class Repo {
     }
   }
 
-  static Stream<Map<String, dynamic>?> profile(String id) => sb
-      .from('profiles')
-      .stream(primaryKey: ['id'])
-      .eq('id', id)
-      .map((l) => l.isEmpty ? null : l.first);
+  /// تحديث كل 3 ثواني بدل Realtime (أبسط وأضمن)
+  static Stream<Map<String, dynamic>?> profile(String id) async* {
+    while (true) {
+      try {
+        yield await sb.from('profiles').select().eq('id', id).maybeSingle();
+      } catch (_) {
+        yield null;
+      }
+      await Future.delayed(const Duration(seconds: 3));
+    }
+  }
 
-  static Stream<List<Map<String, dynamic>>> children(String fid) => sb
-      .from('children')
-      .stream(primaryKey: ['family_id', 'child_id'])
-      .eq('family_id', fid);
+  static Stream<List<Map<String, dynamic>>> children(String fid) async* {
+    while (true) {
+      try {
+        yield List<Map<String, dynamic>>.from(
+            await sb.from('children').select().eq('family_id', fid));
+      } catch (_) {
+        yield [];
+      }
+      await Future.delayed(const Duration(seconds: 3));
+    }
+  }
 
   static Future<String> createPairingCode() async =>
       (await sb.rpc('create_pairing_code')) as String;
