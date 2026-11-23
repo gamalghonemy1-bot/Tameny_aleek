@@ -19,13 +19,19 @@ class Repo {
     }
   }
 
-  /// تحديث كل 3 ثواني بدل Realtime (أبسط وأضمن)
+  /// قراءة الملف الشخصي عبر دالة آمنة، وأي مشكلة تظهر على الشاشة (v4)
   static Stream<Map<String, dynamic>?> profile(String id) async* {
     while (true) {
       try {
-        yield await sb.from('profiles').select().eq('id', id).maybeSingle();
-      } catch (_) {
-        yield null;
+        final r = await sb.rpc('my_profile');
+        final m = Map<String, dynamic>.from(r as Map);
+        if (m['profile'] != null) {
+          yield Map<String, dynamic>.from(m['profile'] as Map);
+        } else {
+          yield {'_error': 'v4 | uid=${m['uid']} | role=${m['jwt_role']} | لا يوجد ملف شخصي'};
+        }
+      } catch (e) {
+        yield {'_error': 'v4 | $e'};
       }
       await Future.delayed(const Duration(seconds: 3));
     }
