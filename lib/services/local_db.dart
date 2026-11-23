@@ -2,7 +2,7 @@ import 'dart:math';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
-/// معرّف UUID فريد لكل حدث (للمزامنة بدون تكرار في المرحلة القادمة)
+/// معرّف UUID فريد لكل حدث (يمنع التكرار عند المزامنة)
 String newUuid() {
   final r = Random.secure();
   final b = List<int>.generate(16, (_) => r.nextInt(256));
@@ -43,7 +43,7 @@ class LocalDb {
     return r.isEmpty ? null : r.first['name'] as String;
   }
 
-  /// يسجّل الحدث، ويتجاهل التكرار (نفس النوع مرتين متتاليتين لنفس المكان).
+  /// يسجّل الحدث ويتجاهل التكرار (نفس النوع مرتين متتاليتين لنفس المكان).
   static Future<bool> addEvent(String placeId, String placeName, String type,
       double? lat, double? lng) async {
     final d = await db;
@@ -65,4 +65,17 @@ class LocalDb {
 
   static Future<List<Map<String, Object?>>> events({int limit = 30}) async =>
       (await db).query('events', orderBy: 'at desc', limit: limit);
+
+  static Future<List<Map<String, Object?>>> unsynced({int limit = 50}) async =>
+      (await db).query('events', where: 'synced = 0', orderBy: 'at asc', limit: limit);
+
+  static Future<void> markSynced(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final d = await db;
+    final b = d.batch();
+    for (final id in ids) {
+      b.update('events', {'synced': 1}, where: 'id = ?', whereArgs: [id]);
+    }
+    await b.commit(noResult: true);
+  }
 }
