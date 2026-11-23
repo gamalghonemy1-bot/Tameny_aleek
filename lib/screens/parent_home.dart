@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/repo.dart';
+import 'locations_screen.dart';
 
 class ParentHome extends StatelessWidget {
   final Map<String, dynamic> user;
@@ -56,7 +57,17 @@ class ParentHome extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
           title: Text('أهلاً ${user['name']}'),
-          actions: [IconButton(icon: const Icon(Icons.logout), onPressed: Repo.logout)],
+          actions: [
+            IconButton(
+              tooltip: 'المواقع الآمنة',
+              icon: const Icon(Icons.place),
+              onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => LocationsScreen(fid: user['family_id'] as String))),
+            ),
+            IconButton(icon: const Icon(Icons.logout), onPressed: Repo.logout),
+          ],
         ),
         floatingActionButton: FloatingActionButton.extended(
           onPressed: () => _addChild(context),
