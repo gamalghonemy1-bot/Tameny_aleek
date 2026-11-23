@@ -78,6 +78,45 @@ class Repo {
   static Future<void> deleteLocation(String id) =>
       sb.from('safe_locations').delete().eq('id', id);
 
+  // ---------- الأحداث والمزامنة ----------
+  /// الابن: يرسل الأحداث غير المُزامَنة ويرجع قائمة المعرّفات التي أكّدها السيرفر
+  static Future<List<String>> syncEvents(List<Map<String, Object?>> evs) async {
+    final payload = [
+      for (final e in evs)
+        {
+          'id': e['id'],
+          'place_id': e['place_id'],
+          'place_name': e['place_name'],
+          'type': e['type'],
+          'lat': e['lat'],
+          'lng': e['lng'],
+          'at': DateTime.parse(e['at'] as String).toUtc().toIso8601String(),
+        }
+    ];
+    final r = await sb.rpc('sync_events', params: {'p_events': payload});
+    return List<String>.from(r as List);
+  }
+
+  /// ولي الأمر: أحدث الأحداث لعائلته
+  static Future<List<Map<String, dynamic>>> fetchEvents(String fid, {int limit = 100}) async =>
+      List<Map<String, dynamic>>.from(await sb
+          .from('geofence_events')
+          .select()
+          .eq('family_id', fid)
+          .order('occurred_at', ascending: false)
+          .limit(limit));
+
+  static Stream<List<Map<String, dynamic>>> events(String fid) async* {
+    while (true) {
+      try {
+        yield await fetchEvents(fid);
+      } catch (_) {
+        yield [];
+      }
+      await Future.delayed(const Duration(seconds: 5));
+    }
+  }
+
   // ---------- الربط ----------
   static Future<String> createPairingCode() async =>
       (await sb.rpc('create_pairing_code')) as String;
