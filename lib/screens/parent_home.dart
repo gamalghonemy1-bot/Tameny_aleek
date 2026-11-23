@@ -5,7 +5,7 @@ import '../services/repo.dart';
 import '../services/speech.dart';
 import 'events_screen.dart';
 import 'locations_screen.dart';
-import 'sound_settings_screen.dart';
+import 'sound_settings.dart';
 
 class ParentHome extends StatefulWidget {
   final Map<String, dynamic> user;
