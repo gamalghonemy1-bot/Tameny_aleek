@@ -2,8 +2,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/repo.dart';
+import '../services/speech.dart';
 import 'events_screen.dart';
 import 'locations_screen.dart';
+import 'sound_settings_screen.dart';
 
 class ParentHome extends StatefulWidget {
   final Map<String, dynamic> user;
@@ -15,6 +17,7 @@ class ParentHome extends StatefulWidget {
 class _ParentHomeState extends State<ParentHome> {
   final _seen = <String>{};
   bool _first = true;
+  bool _checking = false;
   Timer? _timer;
 
   String get _fid => widget.user['family_id'] as String;
@@ -22,6 +25,7 @@ class _ParentHomeState extends State<ParentHome> {
   @override
   void initState() {
     super.initState();
+    Speech.init();
     _check();
     _timer = Timer.periodic(const Duration(seconds: 8), (_) => _check());
   }
@@ -32,8 +36,10 @@ class _ParentHomeState extends State<ParentHome> {
     super.dispose();
   }
 
-  /// يفحص الأحداث الجديدة ويعرض تنبيهاً داخل التطبيق
+  /// يفحص الأحداث الجديدة: تنبيه على الشاشة + نطق عربي (مرة واحدة لكل حدث)
   Future<void> _check() async {
+    if (_checking) return;
+    _checking = true;
     try {
       final list = await Repo.fetchEvents(_fid, limit: 20);
       final fresh = [for (final e in list) if (!_seen.contains(e['id'])) e];
@@ -42,19 +48,19 @@ class _ParentHomeState extends State<ParentHome> {
       }
       if (_first) {
         _first = false;
-        return;
-      }
-      if (!mounted) return;
-      for (final e in fresh.reversed) {
-        HapticFeedback.heavyImpact();
-        SystemSound.play(SystemSoundType.alert);
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          duration: const Duration(seconds: 8),
-          showCloseIcon: true,
-          content: Text(eventText(e), style: const TextStyle(fontSize: 16)),
-        ));
+      } else if (mounted) {
+        for (final e in fresh.reversed) {
+          HapticFeedback.heavyImpact();
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            duration: const Duration(seconds: 8),
+            showCloseIcon: true,
+            content: Text(eventText(e), style: const TextStyle(fontSize: 16)),
+          ));
+          await Speech.speak(eventText(e));
+        }
       }
     } catch (_) {}
+    _checking = false;
   }
 
   Future<void> _addChild() async {
@@ -108,6 +114,12 @@ class _ParentHomeState extends State<ParentHome> {
         appBar: AppBar(
           title: Text('أهلاً ${widget.user['name']}'),
           actions: [
+            IconButton(
+              tooltip: 'إعدادات الصوت',
+              icon: const Icon(Icons.volume_up),
+              onPressed: () => Navigator.push(
+                  context, MaterialPageRoute(builder: (_) => const SoundSettingsScreen())),
+            ),
             IconButton(
               tooltip: 'سجل الوصول والمغادرة',
               icon: const Icon(Icons.history),
