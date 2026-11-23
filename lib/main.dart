@@ -7,6 +7,8 @@ import 'screens/child_home.dart';
 import 'screens/parent_home.dart';
 import 'services/repo.dart';
 
+const appVersion = 'v3';
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Supabase.initialize(url: supabaseUrl, anonKey: supabaseAnonKey);
@@ -44,8 +46,15 @@ class Gate extends StatelessWidget {
             key: ValueKey(s.user.id),
             stream: Repo.profile(s.user.id),
             builder: (_, snap) {
+              if (snap.hasError) return _Loading(info: 'خطأ: ${snap.error}');
+              if (snap.connectionState == ConnectionState.waiting) {
+                return const _Loading(info: 'جاري تحميل الملف الشخصي...');
+              }
               final p = snap.data;
-              if (p == null) return const _Loading();
+              if (p == null) {
+                return _Loading(info: 'لم يُعثر على ملف شخصي لهذا الحساب\nالمعرّف: ${s.user.id}');
+              }
+              if (p['_error'] != null) return _Loading(info: 'خطأ: ${p['_error']}');
               return p['role'] == 'parent' ? ParentHome(user: p) : ChildHome(user: p);
             },
           );
@@ -54,8 +63,23 @@ class Gate extends StatelessWidget {
 }
 
 class _Loading extends StatelessWidget {
-  const _Loading();
+  final String info;
+  const _Loading({required this.info});
   @override
-  Widget build(BuildContext context) =>
-      const Scaffold(body: Center(child: CircularProgressIndicator()));
+  Widget build(BuildContext context) => Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const CircularProgressIndicator(),
+              const SizedBox(height: 16),
+              SelectableText(info, textAlign: TextAlign.center),
+              const SizedBox(height: 8),
+              const Text(appVersion),
+              const SizedBox(height: 8),
+              TextButton(onPressed: Repo.logout, child: const Text('تسجيل الخروج')),
+            ]),
+          ),
+        ),
+      );
 }
