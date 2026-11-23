@@ -1,2 +1,2 @@
-const supabaseUrl = String.fromEnvironment('SUPABASE_URL');
-const supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
+const supabaseUrl = 'https://wpbbxeryfbfhnnsvspsv.supabase.co';
+const supabaseAnonKey = 'sb_publishable_tdWCFbxyLJCcvZHPbZb_-A_sTj4jRPQ';
