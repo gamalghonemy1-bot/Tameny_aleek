@@ -20,13 +20,27 @@ jobs:
         with:
           channel: stable
           cache: true
-      - run: flutter create --org com.tammeny --platforms=android,ios .
+      - run: flutter create --org com.tammeny --project-name tammeny --platforms=android,ios .
+      - name: Generate Firebase config
+        run: |
+          python3 - <<'PY'
+          import json
+          d = json.load(open('google-services.json', encoding='utf-8'))
+          c = d['client'][0]
+          out = f"""const firebaseApiKey = '{c['api_key'][0]['current_key']}';
+          const firebaseAppId = '{c['client_info']['mobilesdk_app_id']}';
+          const firebaseSenderId = '{d['project_info']['project_number']}';
+          const firebaseProjectId = '{d['project_info']['project_id']}';
+          """
+          open('lib/firebase_config.dart', 'w', encoding='utf-8').write(out)
+          PY
       - name: Configure Android manifest
         run: |
           python3 - <<'PY'
           p = 'android/app/src/main/AndroidManifest.xml'
           s = open(p, encoding='utf-8').read()
           perms = """<uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
               <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
               <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION"/>
