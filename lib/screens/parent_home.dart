@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../services/push.dart';
 import '../services/repo.dart';
 import '../services/speech.dart';
 import 'events_screen.dart';
@@ -26,6 +27,14 @@ class _ParentHomeState extends State<ParentHome> {
   void initState() {
     super.initState();
     Speech.init();
+    Push.register().then((e) {
+      if (e != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(e),
+            duration: const Duration(seconds: 15),
+            showCloseIcon: true));
+      }
+    });
     _check();
     _timer = Timer.periodic(const Duration(seconds: 8), (_) => _check());
   }
