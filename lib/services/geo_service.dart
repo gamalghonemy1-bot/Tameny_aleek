@@ -1,7 +1,29 @@
 import 'dart:ui';
+import 'package:flutter/widgets.dart';
 import 'package:native_geofence/native_geofence.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import '../config.dart';
 import 'local_db.dart';
+import 'repo.dart';
+
+/// رفع فوري للأحداث غير المُزامَنة حتى والتطبيق مغلق (إن توفر إنترنت).
+Future<void> _backgroundSync() async {
+  try {
+    WidgetsFlutterBinding.ensureInitialized();
+    try {
+      await Supabase.initialize(url: supabaseUrl, anonKey: supabaseAnonKey)
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {}
+    if (sb.auth.currentSession == null) return;
+    final pending = await LocalDb.unsynced();
+    if (pending.isEmpty) return;
+    final done = await Repo.syncEvents(pending);
+    await LocalDb.markSynced(done);
+  } catch (_) {
+    // بدون إنترنت: يبقى الحدث محفوظاً ويُرفع لاحقاً
+  }
+}
 
 /// يُستدعى من النظام عند دخول/خروج الابن (حتى والتطبيق مغلق).
 @pragma('vm:entry-point')
@@ -17,6 +39,7 @@ Future<void> geofenceTriggered(GeofenceCallbackParams params) async {
     final name = await LocalDb.placeName(g.id) ?? 'مكان';
     await LocalDb.addEvent(g.id, name, type, params.location?.latitude, params.location?.longitude);
   }
+  await _backgroundSync();
 }
 
 class GeoService {
@@ -51,7 +74,7 @@ class GeoService {
             androidSettings: AndroidGeofenceSettings(
               initialTriggers: {GeofenceEvent.enter},
               expiration: const Duration(days: 365),
-              notificationResponsiveness: const Duration(seconds: 30),
+              notificationResponsiveness: const Duration(seconds: 10),
             ),
           ),
           geofenceTriggered,
