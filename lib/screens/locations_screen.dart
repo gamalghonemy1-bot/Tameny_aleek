@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import '../services/repo.dart';
+import '../widgets.dart';
 
 const placeTypes = {
   'home': 'المنزل',
@@ -12,13 +13,37 @@ const placeTypes = {
   'other': 'آخر',
 };
 
-class LocationsScreen extends StatelessWidget {
+const placeIcons = {
+  'home': Icons.home_rounded,
+  'school': Icons.school_rounded,
+  'university': Icons.account_balance_rounded,
+  'lessons': Icons.menu_book_rounded,
+  'club': Icons.sports_soccer_rounded,
+  'training': Icons.fitness_center_rounded,
+  'other': Icons.place_rounded,
+};
+
+class LocationsView extends StatelessWidget {
   final String fid;
-  const LocationsScreen({super.key, required this.fid});
+  const LocationsView({super.key, required this.fid});
+
+  Future<void> _delete(BuildContext context, Map<String, dynamic> l) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: Text('حذف «${l['name']}»؟'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('تراجع')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('حذف')),
+        ],
+      ),
+    );
+    if (ok == true) await Repo.deleteLocation(l['id']);
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('المواقع الآمنة')),
+        backgroundColor: Colors.transparent,
         floatingActionButton: FloatingActionButton.extended(
           onPressed: () => showDialog(context: context, builder: (_) => _AddDialog(fid: fid)),
           icon: const Icon(Icons.add_location_alt),
@@ -29,23 +54,31 @@ class LocationsScreen extends StatelessWidget {
           builder: (_, snap) {
             final rows = snap.data ?? [];
             if (rows.isEmpty) {
-              return const Center(
-                  child: Padding(
-                padding: EdgeInsets.all(32),
-                child: Text(
-                    'لا توجد مواقع بعد.\nقف في المكان المطلوب (مثل المدرسة) واضغط «إضافة موقع» ثم «استخدم موقعي الحالي».',
-                    textAlign: TextAlign.center),
-              ));
+              return const EmptyState(
+                  icon: Icons.location_off_outlined,
+                  text:
+                      'لا توجد مواقع بعد.\nقف في المكان المطلوب (مثل المدرسة) واضغط «إضافة موقع» ثم «استخدم موقعي الحالي».');
             }
-            return ListView(children: [
+            return ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 96), children: [
               for (final l in rows)
-                ListTile(
-                  leading: const CircleAvatar(child: Icon(Icons.place)),
-                  title: Text(l['name']),
-                  subtitle: Text('${placeTypes[l['type']] ?? 'آخر'} • نصف القطر ${l['radius_m']} م'),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () => Repo.deleteLocation(l['id']),
+                Card(
+                  margin: const EdgeInsets.only(top: 12),
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    leading: Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                          color: kTeal.withValues(alpha: .12),
+                          borderRadius: BorderRadius.circular(14)),
+                      child: Icon(placeIcons[l['type']] ?? Icons.place_rounded, color: kDark),
+                    ),
+                    title: Text(l['name'], style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: Text(
+                        '${placeTypes[l['type']] ?? 'آخر'} • نصف القطر ${l['radius_m']} متر'),
+                    trailing: IconButton(
+                      icon: Icon(Icons.delete_outline, color: Colors.red.shade400),
+                      onPressed: () => _delete(context, l),
+                    ),
                   ),
                 ),
             ]);
@@ -100,14 +133,15 @@ class _AddDialogState extends State<_AddDialog> {
     }
     setState(() => _busy = true);
     try {
-      await Repo.addLocation(
-          widget.fid, _name.text.trim(), _type, lat, lng, _radius.round());
+      await Repo.addLocation(widget.fid, _name.text.trim(), _type, lat, lng, _radius.round());
       if (mounted) Navigator.pop(context);
     } catch (e) {
-      if (mounted) setState(() {
-        _msg = Repo.error(e);
-        _busy = false;
-      });
+      if (mounted) {
+        setState(() {
+          _msg = Repo.error(e);
+          _busy = false;
+        });
+      }
     }
   }
 
@@ -116,8 +150,9 @@ class _AddDialogState extends State<_AddDialog> {
         title: const Text('موقع جديد'),
         content: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(controller: _name, decoration: const InputDecoration(labelText: 'اسم المكان')),
-            const SizedBox(height: 8),
+            TextField(
+                controller: _name, decoration: const InputDecoration(labelText: 'اسم المكان')),
+            const SizedBox(height: 10),
             DropdownButtonFormField<String>(
               value: _type,
               decoration: const InputDecoration(labelText: 'النوع'),
@@ -127,7 +162,7 @@ class _AddDialogState extends State<_AddDialog> {
               ],
               onChanged: (v) => setState(() => _type = v!),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Text('نصف القطر: ${_radius.round()} متر'),
             Slider(
                 value: _radius,
@@ -140,10 +175,12 @@ class _AddDialogState extends State<_AddDialog> {
               icon: const Icon(Icons.my_location),
               label: const Text('استخدم موقعي الحالي'),
             ),
+            const SizedBox(height: 10),
             TextField(
                 controller: _lat,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
                 decoration: const InputDecoration(labelText: 'خط العرض')),
+            const SizedBox(height: 10),
             TextField(
                 controller: _lng,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
