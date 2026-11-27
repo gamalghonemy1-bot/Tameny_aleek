@@ -7,8 +7,9 @@ import 'screens/auth_screen.dart';
 import 'screens/child_home.dart';
 import 'screens/parent_home.dart';
 import 'services/repo.dart';
+import 'widgets.dart';
 
-const appVersion = 'v5';
+const appVersion = 'v6';
 
 /// آخر أخطاء حدثت في التطبيق (تظهر في شريط أحمر أسفل الشاشة)
 final appErrors = ValueNotifier<String>('');
@@ -30,6 +31,48 @@ Future<void> main() async {
 
 class TammenyApp extends StatelessWidget {
   const TammenyApp({super.key});
+
+  ThemeData _theme() {
+    final r14 = BorderRadius.circular(14);
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: ColorScheme.fromSeed(seedColor: kTeal),
+      scaffoldBackgroundColor: const Color(0xFFF4F8F8),
+      appBarTheme: const AppBarTheme(
+        centerTitle: true,
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        foregroundColor: Color(0xFF123B3C),
+        titleTextStyle:
+            TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Color(0xFF123B3C)),
+      ),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: Colors.white,
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+            side: const BorderSide(color: Color(0xFFE2EBEB))),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: const Color(0xFFF1F6F6),
+        border: OutlineInputBorder(borderRadius: r14, borderSide: BorderSide.none),
+        enabledBorder: OutlineInputBorder(borderRadius: r14, borderSide: BorderSide.none),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 48),
+            shape: RoundedRectangleBorder(borderRadius: r14)),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: Colors.white,
+        indicatorColor: kTeal.withValues(alpha: .15),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => MaterialApp(
         title: 'طمني عليك',
@@ -41,7 +84,7 @@ class TammenyApp extends StatelessWidget {
           GlobalWidgetsLocalizations.delegate,
           GlobalCupertinoLocalizations.delegate,
         ],
-        theme: ThemeData(colorSchemeSeed: const Color(0xFF2E9E8F), useMaterial3: true),
+        theme: _theme(),
         builder: (context, child) => Stack(children: [
           child!,
           Positioned(
@@ -88,7 +131,7 @@ class Gate extends StatelessWidget {
             builder: (_, snap) {
               if (snap.hasError) return _Loading(info: 'خطأ: ${snap.error}');
               if (snap.connectionState == ConnectionState.waiting) {
-                return const _Loading(info: 'جاري تحميل الملف الشخصي...');
+                return const _Loading(info: 'جاري التحميل...');
               }
               final p = snap.data;
               if (p == null) {
