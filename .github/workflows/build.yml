@@ -20,6 +20,7 @@ jobs:
         with:
           channel: stable
           cache: true
+      - run: flutter create --org com.tammeny --project-name tammeny --platforms=android,ios .
       - name: Generate Firebase config
         run: |
           python3 - <<'PY'
@@ -36,7 +37,7 @@ jobs:
       - name: Configure Android manifest
         run: |
           python3 - <<'PY'
-          p = 'android/app/src/main/Manifest.xml'
+          p = 'android/app/src/main/AndroidManifest.xml'
           s = open(p, encoding='utf-8').read()
           perms = """<uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
