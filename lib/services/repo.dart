@@ -2,7 +2,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 final sb = Supabase.instance.client;
 
-/// Everything that talks to Supabase lives here.
+/// كل التعامل مع Supabase في مكان واحد.
 class Repo {
   static String get uid => sb.auth.currentUser!.id;
 
@@ -48,7 +48,7 @@ class Repo {
     }
   }
 
-  // ---------- Safe locations ----------
+  // ---------- المواقع الآمنة ----------
   static Future<List<Map<String, dynamic>>> fetchLocations(String fid) async =>
       List<Map<String, dynamic>>.from(
           await sb.from('safe_locations').select().eq('family_id', fid).order('created_at'));
@@ -78,7 +78,7 @@ class Repo {
   static Future<void> deleteLocation(String id) =>
       sb.from('safe_locations').delete().eq('id', id);
 
-  // ---------- Events and sync ----------
+  // ---------- الأحداث والمزامنة ----------
   static Future<List<String>> syncEvents(List<Map<String, Object?>> evs) async {
     final payload = [
       for (final e in evs)
@@ -115,7 +115,7 @@ class Repo {
     }
   }
 
-  // ---------- SOS ----------
+  // ---------- الاستغاثة ----------
   static Future<List<Map<String, dynamic>>> fetchSos(String fid, {int limit = 30}) async =>
       List<Map<String, dynamic>>.from(await sb
           .from('sos_alerts')
@@ -132,7 +132,7 @@ class Repo {
     }
   }
 
-  // ---------- Pairing ----------
+  // ---------- الربط ----------
   static Future<String> createPairingCode() async =>
       (await sb.rpc('create_pairing_code')) as String;
 
