@@ -36,7 +36,7 @@ jobs:
       - name: Configure Android manifest
         run: |
           python3 - <<'PY'
-          p = 'android/app/src/main/AndroidManifest.xml'
+          p = 'android/app/src/main/Manifest.xml'
           s = open(p, encoding='utf-8').read()
           perms = """<uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
