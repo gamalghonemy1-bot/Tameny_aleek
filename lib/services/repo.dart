@@ -1,154 +1,65 @@
-import 'package:supabase_flutter/supabase_flutter.dart';
+create table public.sos_alerts (
+  id uuid primary key,
+  family_id uuid not null references public.families(id) on delete cascade,
+  child_id uuid not null references auth.users(id) on delete cascade,
+  child_name text not null default '',
+  message text not null,
+  lat double precision, lng double precision, accuracy double precision,
+  photos text[] not null default '{}',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index on public.sos_alerts(family_id, created_at desc);
+alter table public.sos_alerts enable row level security;
+create policy sos_read on public.sos_alerts for select to authenticated
+using (child_id = (select auth.uid())
+  or exists (select 1 from public.families f where f.id = family_id and f.parent_id = (select auth.uid())));
+grant select on public.sos_alerts to authenticated;
 
-final sb = Supabase.instance.client;
+create function public.send_sos(p_id uuid, p_lat double precision, p_lng double precision, p_acc double precision)
+returns void language plpgsql security definer set search_path = '' as $$
+declare me uuid := auth.uid(); fid uuid; cname text;
+begin
+  select family_id into fid from public.children where child_id = me limit 1;
+  if fid is null then raise exception 'not linked'; end if;
+  select name into cname from public.profiles where id = me;
+  insert into public.sos_alerts(id, family_id, child_id, child_name, message, lat, lng, accuracy)
+  values (p_id, fid, me, coalesce(cname, ''), 'أنا بخير، محتاج التواصل معكم', p_lat, p_lng, p_acc)
+  on conflict (id) do update
+    set lat = coalesce(excluded.lat, public.sos_alerts.lat),
+        lng = coalesce(excluded.lng, public.sos_alerts.lng),
+        accuracy = coalesce(excluded.accuracy, public.sos_alerts.accuracy),
+        updated_at = now()
+    where public.sos_alerts.child_id = me;
+end $$;
 
-/// كل التعامل مع Supabase في مكان واحد.
-class Repo {
-  static String get uid => sb.auth.currentUser!.id;
+create function public.sos_add_photos(p_id uuid, p_photos text[])
+returns void language plpgsql security definer set search_path = '' as $$
+declare me uuid := auth.uid();
+begin
+  if exists (select 1 from unnest(p_photos) x where x not like me::text || '/%') then
+    raise exception 'bad path';
+  end if;
+  update public.sos_alerts set photos = p_photos, updated_at = now()
+  where id = p_id and child_id = me;
+end $$;
 
-  static Future<void> login(String email, String pass) =>
-      sb.auth.signInWithPassword(email: email.trim(), password: pass);
+revoke execute on function public.send_sos(uuid, double precision, double precision, double precision) from public, anon;
+revoke execute on function public.sos_add_photos(uuid, text[]) from public, anon;
+grant execute on function public.send_sos(uuid, double precision, double precision, double precision) to authenticated;
+grant execute on function public.sos_add_photos(uuid, text[]) to authenticated;
 
-  static Future<void> logout() => sb.auth.signOut();
+-- مخزن الصور (خاص): الابن يرفع في مجلده فقط، وولي الأمر يرى صور أبناء عائلته فقط
+insert into storage.buckets (id, name, public) values ('sos-photos', 'sos-photos', false)
+on conflict (id) do nothing;
 
-  static Future<void> register(String name, String email, String pass, String role) async {
-    final r = await sb.auth.signUp(
-        email: email.trim(), password: pass, data: {'name': name.trim(), 'role': role});
-    if (r.session == null) {
-      throw 'تم إرسال رسالة تأكيد على بريدك، أكّده ثم سجّل الدخول';
-    }
-  }
+create policy sos_upload on storage.objects for insert to authenticated
+with check (bucket_id = 'sos-photos' and (storage.foldername(name))[1] = (select auth.uid())::text);
 
-  static Stream<Map<String, dynamic>?> profile(String id) async* {
-    while (true) {
-      try {
-        final r = await sb.rpc('my_profile');
-        final m = Map<String, dynamic>.from(r as Map);
-        if (m['profile'] != null) {
-          yield Map<String, dynamic>.from(m['profile'] as Map);
-        } else {
-          yield {'_error': 'v4 | uid=${m['uid']} | role=${m['jwt_role']} | لا يوجد ملف شخصي'};
-        }
-      } catch (e) {
-        yield {'_error': 'v4 | $e'};
-      }
-      await Future.delayed(const Duration(seconds: 3));
-    }
-  }
-
-  static Stream<List<Map<String, dynamic>>> children(String fid) async* {
-    while (true) {
-      try {
-        yield List<Map<String, dynamic>>.from(
-            await sb.from('children').select().eq('family_id', fid));
-      } catch (_) {
-        yield [];
-      }
-      await Future.delayed(const Duration(seconds: 3));
-    }
-  }
-
-  // ---------- المواقع الآمنة ----------
-  static Future<List<Map<String, dynamic>>> fetchLocations(String fid) async =>
-      List<Map<String, dynamic>>.from(
-          await sb.from('safe_locations').select().eq('family_id', fid).order('created_at'));
-
-  static Stream<List<Map<String, dynamic>>> locations(String fid) async* {
-    while (true) {
-      try {
-        yield await fetchLocations(fid);
-      } catch (_) {
-        yield [];
-      }
-      await Future.delayed(const Duration(seconds: 3));
-    }
-  }
-
-  static Future<void> addLocation(String fid, String name, String type, double lat,
-          double lng, int radius) =>
-      sb.from('safe_locations').insert({
-        'family_id': fid,
-        'name': name,
-        'type': type,
-        'lat': lat,
-        'lng': lng,
-        'radius_m': radius,
-      });
-
-  static Future<void> deleteLocation(String id) =>
-      sb.from('safe_locations').delete().eq('id', id);
-
-  // ---------- الأحداث والمزامنة ----------
-  /// الابن: يرسل الأحداث غير المُزامَنة ويرجع قائمة المعرّفات التي أكّدها السيرفر
-  static Future<List<String>> syncEvents(List<Map<String, Object?>> evs) async {
-    final payload = [
-      for (final e in evs)
-        {
-          'id': e['id'],
-          'place_id': e['place_id'],
-          'place_name': e['place_name'],
-          'type': e['type'],
-          'lat': e['lat'],
-          'lng': e['lng'],
-          'at': DateTime.parse(e['at'] as String).toUtc().toIso8601String(),
-        }
-    ];
-    final r = await sb.rpc('sync_events', params: {'p_events': payload});
-    return List<String>.from(r as List);
-  }
-
-  /// ولي الأمر: أحدث الأحداث لعائلته
-  static Future<List<Map<String, dynamic>>> fetchEvents(String fid, {int limit = 100}) async =>
-      List<Map<String, dynamic>>.from(await sb
-          .from('geofence_events')
-          .select()
-          .eq('family_id', fid)
-          .order('occurred_at', ascending: false)
-          .limit(limit));
-
-  static Stream<List<Map<String, dynamic>>> events(String fid) async* {
-    while (true) {
-      try {
-        yield await fetchEvents(fid);
-      } catch (_) {
-        yield [];
-      }
-      await Future.delayed(const Duration(seconds: 5));
-    }
-  }
-
-  // ---------- الربط ----------
-  static Future<String> createPairingCode() async =>
-      (await sb.rpc('create_pairing_code')) as String;
-
-  static Future<void> joinFamily(String code) async {
-    final r = await sb.rpc('join_family', params: {'p_code': code});
-    switch (r) {
-      case 'ok':
-        return;
-      case 'locked':
-        throw 'محاولات كثيرة خاطئة، انتظر 10 دقائق';
-      case 'not_child':
-        throw 'هذا الحساب ليس حساب ابن';
-      default:
-        throw 'الكود غير صحيح أو منتهي';
-    }
-  }
-
-  static Future<void> unlinkChild(String childId) =>
-      sb.rpc('unlink_child', params: {'p_child': childId});
-
-  static String error(Object e) {
-    if (e is String) return e;
-    if (e is AuthException) {
-      final m = e.message.toLowerCase();
-      if (m.contains('invalid login')) return 'البريد أو كلمة المرور غير صحيحة';
-      if (m.contains('already registered')) return 'هذا البريد مسجّل من قبل';
-      if (m.contains('password should')) return 'كلمة المرور ضعيفة (6 أحرف على الأقل)';
-      if (m.contains('not confirmed')) return 'البريد غير مؤكَّد';
-      return 'خطأ دخول: ${e.message}';
-    }
-    final t = e.toString();
-    return 'خطأ: ${t.length > 220 ? t.substring(0, 220) : t}';
-  }
-}
+create policy sos_read_obj on storage.objects for select to authenticated
+using (bucket_id = 'sos-photos' and (
+  (storage.foldername(name))[1] = (select auth.uid())::text
+  or exists (select 1 from public.children c join public.families f on f.id = c.family_id
+             where c.child_id::text = (storage.foldername(name))[1]
+               and f.parent_id = (select auth.uid()))
+));
