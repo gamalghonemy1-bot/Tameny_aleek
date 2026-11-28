@@ -1,65 +1,173 @@
-create table public.sos_alerts (
-  id uuid primary key,
-  family_id uuid not null references public.families(id) on delete cascade,
-  child_id uuid not null references auth.users(id) on delete cascade,
-  child_name text not null default '',
-  message text not null,
-  lat double precision, lng double precision, accuracy double precision,
-  photos text[] not null default '{}',
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create index on public.sos_alerts(family_id, created_at desc);
-alter table public.sos_alerts enable row level security;
-create policy sos_read on public.sos_alerts for select to authenticated
-using (child_id = (select auth.uid())
-  or exists (select 1 from public.families f where f.id = family_id and f.parent_id = (select auth.uid())));
-grant select on public.sos_alerts to authenticated;
+import 'dart:async';
+import 'package:camera/camera.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'local_db.dart';
+import 'repo.dart';
 
-create function public.send_sos(p_id uuid, p_lat double precision, p_lng double precision, p_acc double precision)
-returns void language plpgsql security definer set search_path = '' as $$
-declare me uuid := auth.uid(); fid uuid; cname text;
-begin
-  select family_id into fid from public.children where child_id = me limit 1;
-  if fid is null then raise exception 'not linked'; end if;
-  select name into cname from public.profiles where id = me;
-  insert into public.sos_alerts(id, family_id, child_id, child_name, message, lat, lng, accuracy)
-  values (p_id, fid, me, coalesce(cname, ''), 'أنا بخير، محتاج التواصل معكم', p_lat, p_lng, p_acc)
-  on conflict (id) do update
-    set lat = coalesce(excluded.lat, public.sos_alerts.lat),
-        lng = coalesce(excluded.lng, public.sos_alerts.lng),
-        accuracy = coalesce(excluded.accuracy, public.sos_alerts.accuracy),
-        updated_at = now()
-    where public.sos_alerts.child_id = me;
-end $$;
+typedef OnStep = void Function(String key, String text, bool? ok);
+typedef OnCamera = void Function(CameraController? c);
 
-create function public.sos_add_photos(p_id uuid, p_photos text[])
-returns void language plpgsql security definer set search_path = '' as $$
-declare me uuid := auth.uid();
-begin
-  if exists (select 1 from unnest(p_photos) x where x not like me::text || '/%') then
-    raise exception 'bad path';
-  end if;
-  update public.sos_alerts set photos = p_photos, updated_at = now()
-  where id = p_id and child_id = me;
-end $$;
+/// منطق الاستغاثة: رسالة + موقع + 3 صور، كلها بالتوازي وبإعادة محاولة عند ضعف الإنترنت.
+class SosService {
+  static const message = 'أنا بخير، محتاج التواصل معكم';
+  static Timer? _live;
 
-revoke execute on function public.send_sos(uuid, double precision, double precision, double precision) from public, anon;
-revoke execute on function public.sos_add_photos(uuid, text[]) from public, anon;
-grant execute on function public.send_sos(uuid, double precision, double precision, double precision) to authenticated;
-grant execute on function public.sos_add_photos(uuid, text[]) to authenticated;
+  static Future<bool> _retry(Future<dynamic> Function() f,
+      {int tries = 24, void Function()? onFirstFail}) async {
+    for (var i = 0; i < tries; i++) {
+      try {
+        await f();
+        return true;
+      } catch (_) {
+        if (i == 0) onFirstFail?.call();
+        await Future.delayed(const Duration(seconds: 5));
+      }
+    }
+    return false;
+  }
 
--- مخزن الصور (خاص): الابن يرفع في مجلده فقط، وولي الأمر يرى صور أبناء عائلته فقط
-insert into storage.buckets (id, name, public) values ('sos-photos', 'sos-photos', false)
-on conflict (id) do nothing;
+  static Future<Position?> _lastKnown() async {
+    try {
+      return await Geolocator.getLastKnownPosition();
+    } catch (_) {
+      return null;
+    }
+  }
 
-create policy sos_upload on storage.objects for insert to authenticated
-with check (bucket_id = 'sos-photos' and (storage.foldername(name))[1] = (select auth.uid())::text);
+  static Future<Position?> _current() async {
+    try {
+      var p = await Geolocator.checkPermission();
+      if (p == LocationPermission.denied) p = await Geolocator.requestPermission();
+      if (p == LocationPermission.denied || p == LocationPermission.deniedForever) return null;
+      return await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 8)));
+    } catch (_) {
+      return null;
+    }
+  }
 
-create policy sos_read_obj on storage.objects for select to authenticated
-using (bucket_id = 'sos-photos' and (
-  (storage.foldername(name))[1] = (select auth.uid())::text
-  or exists (select 1 from public.children c join public.families f on f.id = c.family_id
-             where c.child_id::text = (storage.foldername(name))[1]
-               and f.parent_id = (select auth.uid()))
-));
+  static Future<void> _send(String id, Position? p) => sb.rpc('send_sos', params: {
+        'p_id': id,
+        'p_lat': p?.latitude,
+        'p_lng': p?.longitude,
+        'p_acc': p?.accuracy,
+      });
+
+  static void stopLive() {
+    _live?.cancel();
+    _live = null;
+  }
+
+  /// موقع مباشر: تحديث كل 10 ثواني لمدة 5 دقائق (والتطبيق مفتوح)
+  static void _startLive(String id) {
+    stopLive();
+    var n = 0;
+    _live = Timer.periodic(const Duration(seconds: 10), (t) async {
+      if (++n > 30) {
+        t.cancel();
+        return;
+      }
+      final p = await _current();
+      if (p != null) {
+        try {
+          await _send(id, p);
+        } catch (_) {}
+      }
+    });
+  }
+
+  /// 3 صور متتالية بالكاميرا الخلفية
+  static Future<List<XFile>> _capture(OnStep onStep, OnCamera onCamera) async {
+    final shots = <XFile>[];
+    CameraController? c;
+    try {
+      final cams = await availableCameras();
+      if (cams.isEmpty) {
+        onStep('cam', 'لا توجد كاميرا في الجهاز', false);
+        return shots;
+      }
+      final desc = cams.firstWhere((x) => x.lensDirection == CameraLensDirection.back,
+          orElse: () => cams.first);
+      c = CameraController(desc, ResolutionPreset.medium, enableAudio: false);
+      await c.initialize();
+      onCamera(c);
+      for (var i = 0; i < 3; i++) {
+        final f = await c.takePicture();
+        shots.add(f);
+        onStep('cam', 'تم التقاط ${i + 1} من 3 صور', i == 2 ? true : null);
+        if (i < 2) await Future.delayed(const Duration(milliseconds: 250));
+      }
+    } catch (_) {
+      onStep('cam', 'تعذر تشغيل الكاميرا. اسمح بإذن الكاميرا من إعدادات التطبيق', false);
+    } finally {
+      onCamera(null);
+      await Future.delayed(const Duration(milliseconds: 150));
+      try {
+        await c?.dispose();
+      } catch (_) {}
+    }
+    return shots;
+  }
+
+  static Future<void> _upload(String id, List<XFile> shots, OnStep onStep) async {
+    final uid = Repo.uid;
+    final paths = <String>[];
+    onStep('up', 'جاري رفع الصور...', null);
+    for (var i = 0; i < shots.length; i++) {
+      final bytes = await shots[i].readAsBytes();
+      final path = '$uid/$id-${i + 1}.jpg';
+      final ok = await _retry(() => sb.storage.from('sos-photos').uploadBinary(path, bytes,
+          fileOptions: const FileOptions(contentType: 'image/jpeg', upsert: true)));
+      if (!ok) {
+        onStep('up', 'تعذر رفع الصور الآن', false);
+        return;
+      }
+      paths.add(path);
+      await _retry(() => sb.rpc('sos_add_photos', params: {'p_id': id, 'p_photos': paths}));
+      onStep('up', 'تم إرسال ${paths.length} من ${shots.length} صور',
+          paths.length == shots.length ? true : null);
+    }
+  }
+
+  static Future<void> trigger({required OnStep onStep, required OnCamera onCamera}) async {
+    final id = newUuid();
+    stopLive();
+
+    // 1) الرسالة فوراً مع آخر موقع معروف
+    final last = await _lastKnown();
+    final msgDone = _retry(() => _send(id, last),
+            onFirstFail: () => onStep('msg', 'لا يوجد إنترنت، سنعيد الإرسال تلقائياً', null))
+        .then((ok) {
+      onStep('msg', ok ? 'أُرسلت رسالتك: «$message»' : 'تعذر إرسال الرسالة، تأكد من الإنترنت', ok);
+      return ok;
+    });
+
+    // 2) الموقع الدقيق بالتوازي
+    final locDone = () async {
+      final p = await _current();
+      if (p == null) {
+        onStep('loc', 'تعذر تحديد الموقع. فعّل GPS', false);
+        return;
+      }
+      await msgDone;
+      final ok = await _retry(() => _send(id, p));
+      onStep('loc', ok ? 'تم إرسال موقعك (±${p.accuracy.round()} م) ويتجدد كل 10 ثواني' : 'تعذر إرسال الموقع', ok);
+      if (ok) _startLive(id);
+    }();
+
+    // 3) الكاميرا بالتوازي
+    final shots = await _capture(onStep, onCamera);
+
+    // 4) رفع الصور بعد وصول الرسالة
+    if (shots.isEmpty) {
+      onStep('up', 'لا توجد صور للإرسال', false);
+    } else if (await msgDone) {
+      await _upload(id, shots, onStep);
+    } else {
+      onStep('up', 'لم تُرسل الصور لأن الرسالة لم تصل', false);
+    }
+    await locDone;
+  }
+}
