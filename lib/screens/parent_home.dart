@@ -1,297 +1,65 @@
-import 'dart:async';
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import '../services/push.dart';
-import '../services/repo.dart';
-import '../services/speech.dart';
-import '../widgets.dart';
-import 'events_screen.dart';
-import 'locations_screen.dart';
-import 'sound_settings.dart';
+create table public.sos_alerts (
+  id uuid primary key,
+  family_id uuid not null references public.families(id) on delete cascade,
+  child_id uuid not null references auth.users(id) on delete cascade,
+  child_name text not null default '',
+  message text not null,
+  lat double precision, lng double precision, accuracy double precision,
+  photos text[] not null default '{}',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index on public.sos_alerts(family_id, created_at desc);
+alter table public.sos_alerts enable row level security;
+create policy sos_read on public.sos_alerts for select to authenticated
+using (child_id = (select auth.uid())
+  or exists (select 1 from public.families f where f.id = family_id and f.parent_id = (select auth.uid())));
+grant select on public.sos_alerts to authenticated;
 
-class ParentHome extends StatefulWidget {
-  final Map<String, dynamic> user;
-  const ParentHome({super.key, required this.user});
-  @override
-  State<ParentHome> createState() => _ParentHomeState();
-}
+create function public.send_sos(p_id uuid, p_lat double precision, p_lng double precision, p_acc double precision)
+returns void language plpgsql security definer set search_path = '' as $$
+declare me uuid := auth.uid(); fid uuid; cname text;
+begin
+  select family_id into fid from public.children where child_id = me limit 1;
+  if fid is null then raise exception 'not linked'; end if;
+  select name into cname from public.profiles where id = me;
+  insert into public.sos_alerts(id, family_id, child_id, child_name, message, lat, lng, accuracy)
+  values (p_id, fid, me, coalesce(cname, ''), 'أنا بخير، محتاج التواصل معكم', p_lat, p_lng, p_acc)
+  on conflict (id) do update
+    set lat = coalesce(excluded.lat, public.sos_alerts.lat),
+        lng = coalesce(excluded.lng, public.sos_alerts.lng),
+        accuracy = coalesce(excluded.accuracy, public.sos_alerts.accuracy),
+        updated_at = now()
+    where public.sos_alerts.child_id = me;
+end $$;
 
-class _ParentHomeState extends State<ParentHome> {
-  final _seen = <String>{};
-  bool _first = true;
-  bool _checking = false;
-  int _tab = 0;
-  List<Map<String, dynamic>> _events = [];
-  List<Map<String, dynamic>> _places = [];
-  Timer? _timer;
+create function public.sos_add_photos(p_id uuid, p_photos text[])
+returns void language plpgsql security definer set search_path = '' as $$
+declare me uuid := auth.uid();
+begin
+  if exists (select 1 from unnest(p_photos) x where x not like me::text || '/%') then
+    raise exception 'bad path';
+  end if;
+  update public.sos_alerts set photos = p_photos, updated_at = now()
+  where id = p_id and child_id = me;
+end $$;
 
-  String get _fid => widget.user['family_id'] as String;
+revoke execute on function public.send_sos(uuid, double precision, double precision, double precision) from public, anon;
+revoke execute on function public.sos_add_photos(uuid, text[]) from public, anon;
+grant execute on function public.send_sos(uuid, double precision, double precision, double precision) to authenticated;
+grant execute on function public.sos_add_photos(uuid, text[]) to authenticated;
 
-  @override
-  void initState() {
-    super.initState();
-    Speech.init();
-    Push.register().then((e) {
-      if (e != null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(e), duration: const Duration(seconds: 15), showCloseIcon: true));
-      }
-    });
-    _check();
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _check());
-  }
+-- مخزن الصور (خاص): الابن يرفع في مجلده فقط، وولي الأمر يرى صور أبناء عائلته فقط
+insert into storage.buckets (id, name, public) values ('sos-photos', 'sos-photos', false)
+on conflict (id) do nothing;
 
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
+create policy sos_upload on storage.objects for insert to authenticated
+with check (bucket_id = 'sos-photos' and (storage.foldername(name))[1] = (select auth.uid())::text);
 
-  /// يفحص الأحداث الجديدة: تنبيه على الشاشة + نطق عربي (مرة واحدة لكل حدث)
-  Future<void> _check() async {
-    if (_checking) return;
-    _checking = true;
-    try {
-      final list = await Repo.fetchEvents(_fid, limit: 100);
-      var places = _places;
-      try {
-        places = await Repo.fetchLocations(_fid);
-      } catch (_) {}
-      final fresh = [for (final e in list) if (!_seen.contains(e['id'])) e];
-      for (final e in list) {
-        _seen.add(e['id'] as String);
-      }
-      if (!mounted) return;
-      setState(() {
-        _events = list;
-        _places = places;
-      });
-      if (_first) {
-        _first = false;
-      } else {
-        final items = fresh.reversed.toList();
-        for (var i = 0; i < items.length; i++) {
-          if (!mounted) break;
-          HapticFeedback.heavyImpact();
-          ScaffoldMessenger.of(context)
-            ..clearSnackBars()
-            ..showSnackBar(SnackBar(
-              duration: const Duration(seconds: 8),
-              showCloseIcon: true,
-              content: Text(eventText(items[i]), style: const TextStyle(fontSize: 16)),
-            ));
-          if (i >= items.length - 3) await Speech.speak(eventText(items[i]));
-        }
-      }
-    } catch (_) {
-    } finally {
-      _checking = false;
-    }
-  }
-
-  Future<void> _addChild() async {
-    String code;
-    try {
-      code = await Repo.createPairingCode();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(Repo.error(e))));
-      }
-      return;
-    }
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('كود ربط الابن'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text('أدخل هذا الكود في تطبيق الابن خلال 15 دقيقة (يُستخدم مرة واحدة):'),
-          const SizedBox(height: 16),
-          SelectableText(code,
-              style: const TextStyle(fontSize: 32, letterSpacing: 4, fontWeight: FontWeight.bold)),
-        ]),
-        actions: [
-          TextButton(
-            onPressed: () => Clipboard.setData(ClipboardData(text: code)),
-            child: const Text('نسخ'),
-          ),
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('تم')),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _unlink(String childId, String name) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: Text('إلغاء ربط $name؟'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('تراجع')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('إلغاء الربط')),
-        ],
-      ),
-    );
-    if (ok == true) await Repo.unlinkChild(childId);
-  }
-
-  Widget _stat(IconData i, String v, String l) => Expanded(
-        child: Column(children: [
-          Icon(i, color: Colors.white70, size: 22),
-          const SizedBox(height: 4),
-          Text(v,
-              style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
-          Text(l, style: const TextStyle(color: Colors.white70, fontSize: 12)),
-        ]),
-      );
-
-  Widget _childCard(Map<String, dynamic> c) {
-    Map<String, dynamic>? last;
-    for (final e in _events) {
-      if (e['child_id'] == c['child_id']) {
-        last = e;
-        break;
-      }
-    }
-    final name = (c['name'] as String?) ?? '';
-    String label = 'لا توجد أحداث بعد';
-    Color color = Colors.grey;
-    DateTime? t;
-    if (last != null) {
-      final enter = last['type'] == 'ENTER';
-      label = enter ? 'داخل ${last['place_name']}' : 'غادر ${last['place_name']}';
-      color = enter ? Colors.green.shade700 : Colors.orange.shade800;
-      t = DateTime.parse(last['occurred_at'] as String).toLocal();
-    }
-    return Card(
-      margin: const EdgeInsets.only(top: 12),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Row(children: [
-          CircleAvatar(
-            radius: 26,
-            backgroundColor: kTeal.withValues(alpha: .12),
-            child: Text(name.isNotEmpty ? name[0] : '؟',
-                style: const TextStyle(color: kDark, fontSize: 20, fontWeight: FontWeight.bold)),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(name, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 4),
-              Row(children: [
-                Container(
-                    width: 9,
-                    height: 9,
-                    decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
-                const SizedBox(width: 6),
-                Flexible(child: Text(label, style: TextStyle(color: color, fontWeight: FontWeight.w600))),
-              ]),
-              if (t != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text('${fmtDate(t)} • ${fmtTime(t)}',
-                      style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                ),
-            ]),
-          ),
-          PopupMenuButton<String>(
-            onSelected: (_) => _unlink(c['child_id'], name),
-            itemBuilder: (_) => const [PopupMenuItem(value: 'unlink', child: Text('إلغاء الربط'))],
-          ),
-        ]),
-      ),
-    );
-  }
-
-  Widget _dashboard() {
-    final now = DateTime.now();
-    final todayCount = _events.where((e) {
-      final t = DateTime.parse(e['occurred_at'] as String).toLocal();
-      return t.year == now.year && t.month == now.month && t.day == now.day;
-    }).length;
-    return StreamBuilder<List<Map<String, dynamic>>>(
-      stream: Repo.children(_fid),
-      builder: (_, snap) {
-        final kids = snap.data ?? [];
-        return ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 96), children: [
-          GradientCard(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('أهلاً ${widget.user['name']}',
-                  style: const TextStyle(
-                      color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 4),
-              const Text('اطمئن على أبنائك لحظة بلحظة', style: TextStyle(color: Colors.white70)),
-              const SizedBox(height: 18),
-              Row(children: [
-                _stat(Icons.child_care, '${kids.length}', 'الأبناء'),
-                _stat(Icons.place, '${_places.length}', 'المواقع'),
-                _stat(Icons.bolt, '$todayCount', 'أحداث اليوم'),
-              ]),
-            ]),
-          ),
-          const SizedBox(height: 18),
-          const Text('أبنائي', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-          if (kids.isEmpty)
-            const Padding(
-              padding: EdgeInsets.only(top: 12),
-              child: Card(
-                child: EmptyState(
-                    icon: Icons.person_add_alt_1,
-                    text: 'لم تضف أي ابن بعد.\nاضغط «إضافة ابن» للحصول على كود الربط.'),
-              ),
-            )
-          else
-            for (final c in kids) _childCard(c),
-        ]);
-      },
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    const titles = ['طمني عليك', 'سجل التحركات', 'المواقع الآمنة'];
-    final body = switch (_tab) {
-      0 => _dashboard(),
-      1 => EventsView(key: const ValueKey('events'), fid: _fid),
-      _ => LocationsView(key: const ValueKey('places'), fid: _fid),
-    };
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(titles[_tab]),
-        actions: [
-          IconButton(
-            tooltip: 'إعدادات الصوت',
-            icon: const Icon(Icons.volume_up_outlined),
-            onPressed: () => Navigator.push(
-                context, MaterialPageRoute(builder: (_) => const SoundSettingsScreen())),
-          ),
-          IconButton(
-              tooltip: 'تسجيل الخروج',
-              icon: const Icon(Icons.logout),
-              onPressed: Repo.logout),
-        ],
-      ),
-      floatingActionButton: _tab == 0
-          ? FloatingActionButton.extended(
-              onPressed: _addChild,
-              icon: const Icon(Icons.person_add),
-              label: const Text('إضافة ابن'),
-            )
-          : null,
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(
-              icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home), label: 'الرئيسية'),
-          NavigationDestination(
-              icon: Icon(Icons.swap_vert), selectedIcon: Icon(Icons.swap_vert_circle), label: 'التحركات'),
-          NavigationDestination(
-              icon: Icon(Icons.place_outlined), selectedIcon: Icon(Icons.place), label: 'المواقع'),
-        ],
-      ),
-      body: body,
-    );
-  }
-}
+create policy sos_read_obj on storage.objects for select to authenticated
+using (bucket_id = 'sos-photos' and (
+  (storage.foldername(name))[1] = (select auth.uid())::text
+  or exists (select 1 from public.children c join public.families f on f.id = c.family_id
+             where c.child_id::text = (storage.foldername(name))[1]
+               and f.parent_id = (select auth.uid()))
+));
