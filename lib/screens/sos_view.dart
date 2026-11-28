@@ -1,65 +1,166 @@
-create table public.sos_alerts (
-  id uuid primary key,
-  family_id uuid not null references public.families(id) on delete cascade,
-  child_id uuid not null references auth.users(id) on delete cascade,
-  child_name text not null default '',
-  message text not null,
-  lat double precision, lng double precision, accuracy double precision,
-  photos text[] not null default '{}',
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create index on public.sos_alerts(family_id, created_at desc);
-alter table public.sos_alerts enable row level security;
-create policy sos_read on public.sos_alerts for select to authenticated
-using (child_id = (select auth.uid())
-  or exists (select 1 from public.families f where f.id = family_id and f.parent_id = (select auth.uid())));
-grant select on public.sos_alerts to authenticated;
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../services/repo.dart';
+import '../widgets.dart';
 
-create function public.send_sos(p_id uuid, p_lat double precision, p_lng double precision, p_acc double precision)
-returns void language plpgsql security definer set search_path = '' as $$
-declare me uuid := auth.uid(); fid uuid; cname text;
-begin
-  select family_id into fid from public.children where child_id = me limit 1;
-  if fid is null then raise exception 'not linked'; end if;
-  select name into cname from public.profiles where id = me;
-  insert into public.sos_alerts(id, family_id, child_id, child_name, message, lat, lng, accuracy)
-  values (p_id, fid, me, coalesce(cname, ''), 'أنا بخير، محتاج التواصل معكم', p_lat, p_lng, p_acc)
-  on conflict (id) do update
-    set lat = coalesce(excluded.lat, public.sos_alerts.lat),
-        lng = coalesce(excluded.lng, public.sos_alerts.lng),
-        accuracy = coalesce(excluded.accuracy, public.sos_alerts.accuracy),
-        updated_at = now()
-    where public.sos_alerts.child_id = me;
-end $$;
+class SosView extends StatefulWidget {
+  final String fid;
+  const SosView({super.key, required this.fid});
+  @override
+  State<SosView> createState() => _SosViewState();
+}
 
-create function public.sos_add_photos(p_id uuid, p_photos text[])
-returns void language plpgsql security definer set search_path = '' as $$
-declare me uuid := auth.uid();
-begin
-  if exists (select 1 from unnest(p_photos) x where x not like me::text || '/%') then
-    raise exception 'bad path';
-  end if;
-  update public.sos_alerts set photos = p_photos, updated_at = now()
-  where id = p_id and child_id = me;
-end $$;
+class _SosViewState extends State<SosView> {
+  List<Map<String, dynamic>> _rows = [];
+  final Map<String, String> _urls = {};
+  bool _loaded = false;
+  Timer? _t;
 
-revoke execute on function public.send_sos(uuid, double precision, double precision, double precision) from public, anon;
-revoke execute on function public.sos_add_photos(uuid, text[]) from public, anon;
-grant execute on function public.send_sos(uuid, double precision, double precision, double precision) to authenticated;
-grant execute on function public.sos_add_photos(uuid, text[]) to authenticated;
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _t = Timer.periodic(const Duration(seconds: 5), (_) => _load());
+  }
 
--- مخزن الصور (خاص): الابن يرفع في مجلده فقط، وولي الأمر يرى صور أبناء عائلته فقط
-insert into storage.buckets (id, name, public) values ('sos-photos', 'sos-photos', false)
-on conflict (id) do nothing;
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
+  }
 
-create policy sos_upload on storage.objects for insert to authenticated
-with check (bucket_id = 'sos-photos' and (storage.foldername(name))[1] = (select auth.uid())::text);
+  Future<void> _load() async {
+    try {
+      final r = await Repo.fetchSos(widget.fid);
+      for (final a in r) {
+        for (final p in List<String>.from(a['photos'] ?? [])) {
+          if (!_urls.containsKey(p)) {
+            final u = await Repo.sosPhotoUrl(p);
+            if (u != null) _urls[p] = u;
+          }
+        }
+      }
+      if (mounted) setState(() {
+        _rows = r;
+        _loaded = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loaded = true);
+    }
+  }
 
-create policy sos_read_obj on storage.objects for select to authenticated
-using (bucket_id = 'sos-photos' and (
-  (storage.foldername(name))[1] = (select auth.uid())::text
-  or exists (select 1 from public.children c join public.families f on f.id = c.family_id
-             where c.child_id::text = (storage.foldername(name))[1]
-               and f.parent_id = (select auth.uid()))
-));
+  Future<void> _openMap(double lat, double lng) async {
+    try {
+      await launchUrl(Uri.parse('https://www.google.com/maps/search/?api=1&query=$lat,$lng'),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {}
+  }
+
+  void _zoom(String url) => showDialog(
+        context: context,
+        builder: (_) => Dialog(child: InteractiveViewer(child: Image.network(url))),
+      );
+
+  Widget _card(Map<String, dynamic> a) {
+    final created = DateTime.parse(a['created_at'] as String).toLocal();
+    final updated = DateTime.parse(a['updated_at'] as String).toLocal();
+    final name = (a['child_name'] as String?)?.isNotEmpty == true ? a['child_name'] : 'الابن';
+    final photos = List<String>.from(a['photos'] ?? []);
+    final lat = (a['lat'] as num?)?.toDouble();
+    final lng = (a['lng'] as num?)?.toDouble();
+    final acc = (a['accuracy'] as num?)?.round();
+    final waiting = photos.isEmpty && DateTime.now().difference(created).inMinutes < 3;
+    return Card(
+      margin: const EdgeInsets.only(top: 12),
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(color: Colors.red.shade300, width: 1.5)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Container(
+          color: Colors.red.shade700,
+          padding: const EdgeInsets.all(14),
+          child: Row(children: [
+            const Icon(Icons.emergency, color: Colors.white),
+            const SizedBox(width: 8),
+            Expanded(
+                child: Text('استغاثة من $name',
+                    style: const TextStyle(
+                        color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold))),
+            Text('${fmtDate(created)} • ${fmtTime(created)}',
+                style: const TextStyle(color: Colors.white70, fontSize: 12)),
+          ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                  color: Colors.red.shade50, borderRadius: BorderRadius.circular(14)),
+              child: Text('«${a['message']}»', style: const TextStyle(fontSize: 16)),
+            ),
+            const SizedBox(height: 12),
+            if (lat != null && lng != null) ...[
+              Row(children: [
+                Icon(Icons.place, color: Colors.red.shade700, size: 20),
+                const SizedBox(width: 6),
+                Expanded(
+                    child: Text(
+                        'آخر تحديث للموقع: ${fmtTime(updated)}${acc != null ? ' • الدقة ±$acc م' : ''}',
+                        style: const TextStyle(fontSize: 13))),
+              ]),
+              const SizedBox(height: 8),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+                onPressed: () => _openMap(lat, lng),
+                icon: const Icon(Icons.map),
+                label: const Text('فتح الموقع على الخريطة'),
+              ),
+            ] else
+              const Text('الموقع غير متاح بعد', style: TextStyle(color: Colors.grey)),
+            const SizedBox(height: 12),
+            if (photos.isNotEmpty)
+              SizedBox(
+                height: 96,
+                child: ListView(scrollDirection: Axis.horizontal, children: [
+                  for (final p in photos)
+                    if (_urls[p] != null)
+                      Padding(
+                        padding: const EdgeInsetsDirectional.only(end: 8),
+                        child: GestureDetector(
+                          onTap: () => _zoom(_urls[p]!),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Image.network(_urls[p]!, width: 96, height: 96, fit: BoxFit.cover),
+                          ),
+                        ),
+                      ),
+                ]),
+              )
+            else
+              Text(waiting ? 'الصور في الطريق...' : 'لم تصل صور',
+                  style: const TextStyle(color: Colors.grey)),
+          ]),
+        ),
+      ]),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_loaded) return const Center(child: CircularProgressIndicator());
+    if (_rows.isEmpty) {
+      return const EmptyState(
+          icon: Icons.verified_user_outlined,
+          text: 'لا توجد استغاثات.\nإذا ضغط أحد أبنائك زر الاستغاثة ستظهر رسالته وموقعه وصوره هنا فوراً.');
+    }
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 24), children: [
+        for (final a in _rows) _card(a),
+      ]),
+    );
+  }
+}
