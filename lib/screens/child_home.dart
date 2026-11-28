@@ -1,65 +1,279 @@
-create table public.sos_alerts (
-  id uuid primary key,
-  family_id uuid not null references public.families(id) on delete cascade,
-  child_id uuid not null references auth.users(id) on delete cascade,
-  child_name text not null default '',
-  message text not null,
-  lat double precision, lng double precision, accuracy double precision,
-  photos text[] not null default '{}',
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
-create index on public.sos_alerts(family_id, created_at desc);
-alter table public.sos_alerts enable row level security;
-create policy sos_read on public.sos_alerts for select to authenticated
-using (child_id = (select auth.uid())
-  or exists (select 1 from public.families f where f.id = family_id and f.parent_id = (select auth.uid())));
-grant select on public.sos_alerts to authenticated;
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:permission_handler/permission_handler.dart';
+import '../services/geo_service.dart';
+import '../services/local_db.dart';
+import '../services/repo.dart';
+import '../widgets.dart';
+import 'sos_screen.dart';
 
-create function public.send_sos(p_id uuid, p_lat double precision, p_lng double precision, p_acc double precision)
-returns void language plpgsql security definer set search_path = '' as $$
-declare me uuid := auth.uid(); fid uuid; cname text;
-begin
-  select family_id into fid from public.children where child_id = me limit 1;
-  if fid is null then raise exception 'not linked'; end if;
-  select name into cname from public.profiles where id = me;
-  insert into public.sos_alerts(id, family_id, child_id, child_name, message, lat, lng, accuracy)
-  values (p_id, fid, me, coalesce(cname, ''), 'أنا بخير، محتاج التواصل معكم', p_lat, p_lng, p_acc)
-  on conflict (id) do update
-    set lat = coalesce(excluded.lat, public.sos_alerts.lat),
-        lng = coalesce(excluded.lng, public.sos_alerts.lng),
-        accuracy = coalesce(excluded.accuracy, public.sos_alerts.accuracy),
-        updated_at = now()
-    where public.sos_alerts.child_id = me;
-end $$;
+class ChildHome extends StatefulWidget {
+  final Map<String, dynamic> user;
+  const ChildHome({super.key, required this.user});
+  @override
+  State<ChildHome> createState() => _ChildHomeState();
+}
 
-create function public.sos_add_photos(p_id uuid, p_photos text[])
-returns void language plpgsql security definer set search_path = '' as $$
-declare me uuid := auth.uid();
-begin
-  if exists (select 1 from unnest(p_photos) x where x not like me::text || '/%') then
-    raise exception 'bad path';
-  end if;
-  update public.sos_alerts set photos = p_photos, updated_at = now()
-  where id = p_id and child_id = me;
-end $$;
+class _ChildHomeState extends State<ChildHome> {
+  final _code = TextEditingController();
+  bool _busy = false, _syncing = false, _ok = false, _starting = false;
+  String _status = 'جاري تجهيز المتابعة...';
+  String _sig = '';
+  String? _syncError;
+  int _tick = 0;
+  DateTime? _lastSos;
+  List<Map<String, Object?>> _events = [];
+  Timer? _timer;
 
-revoke execute on function public.send_sos(uuid, double precision, double precision, double precision) from public, anon;
-revoke execute on function public.sos_add_photos(uuid, text[]) from public, anon;
-grant execute on function public.send_sos(uuid, double precision, double precision, double precision) to authenticated;
-grant execute on function public.sos_add_photos(uuid, text[]) to authenticated;
+  String? get _fid => widget.user['family_id'] as String?;
 
--- مخزن الصور (خاص): الابن يرفع في مجلده فقط، وولي الأمر يرى صور أبناء عائلته فقط
-insert into storage.buckets (id, name, public) values ('sos-photos', 'sos-photos', false)
-on conflict (id) do nothing;
+  @override
+  void initState() {
+    super.initState();
+    _work();
+    if (_fid != null) _start();
+    _timer = Timer.periodic(const Duration(seconds: 8), (_) => _work());
+  }
 
-create policy sos_upload on storage.objects for insert to authenticated
-with check (bucket_id = 'sos-photos' and (storage.foldername(name))[1] = (select auth.uid())::text);
+  @override
+  void didUpdateWidget(ChildHome old) {
+    super.didUpdateWidget(old);
+    if (old.user['family_id'] == null && _fid != null) _start(force: true);
+  }
 
-create policy sos_read_obj on storage.objects for select to authenticated
-using (bucket_id = 'sos-photos' and (
-  (storage.foldername(name))[1] = (select auth.uid())::text
-  or exists (select 1 from public.children c join public.families f on f.id = c.family_id
-             where c.child_id::text = (storage.foldername(name))[1]
-               and f.parent_id = (select auth.uid()))
-));
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _work() async {
+    _tick++;
+    await _sync();
+    if (_fid != null && _ok && _tick % 8 == 0) _start();
+  }
+
+  Future<void> _loadEvents() async {
+    try {
+      final e = await LocalDb.events(Repo.uid);
+      if (mounted) setState(() => _events = e);
+    } catch (_) {}
+  }
+
+  Future<void> _sync({bool manual = false}) async {
+    if (_syncing) return;
+    _syncing = true;
+    String? err;
+    try {
+      if (_fid != null) {
+        final pending = await LocalDb.unsynced(Repo.uid);
+        if (pending.isNotEmpty) {
+          final done = await Repo.syncEvents(pending);
+          await LocalDb.markSynced(done);
+        }
+      }
+    } catch (e) {
+      err = Repo.error(e);
+    }
+    _syncing = false;
+    if (mounted) setState(() => _syncError = err);
+    await _loadEvents();
+    if (manual && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(err == null ? 'تمت المزامنة ✓' : 'فشلت المزامنة، تأكد من الإنترنت')));
+    }
+  }
+
+  Future<void> _start({bool force = false}) async {
+    final fid = _fid;
+    if (fid == null || _starting) return;
+    _starting = true;
+    try {
+      // إذن الكاميرا مسبقاً حتى لا يعطّل الاستغاثة وقت الحاجة
+      await Permission.camera.request();
+      final places = await Repo.fetchLocations(fid);
+      final sig =
+          places.map((p) => '${p['id']}|${p['lat']}|${p['lng']}|${p['radius_m']}').join(',');
+      if (!force && _ok && sig == _sig) return;
+      if (mounted) setState(() => _status = 'جاري تفعيل المتابعة...');
+      final err = await GeoService.start(places, Repo.uid);
+      if (!mounted) return;
+      setState(() {
+        _ok = err == null;
+        if (_ok) _sig = sig;
+        _status = err ??
+            (places.isEmpty
+                ? 'المتابعة مفعّلة، لكن ولي الأمر لم يضف مواقع بعد'
+                : 'المتابعة مفعّلة على ${places.length} موقع');
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _ok = false;
+          _status = 'تعذر التفعيل، تأكد من الإنترنت ثم اضغط «تحديث المواقع»';
+        });
+      }
+    } finally {
+      _starting = false;
+    }
+  }
+
+  Future<void> _join() async {
+    setState(() => _busy = true);
+    try {
+      await Repo.joinFamily(_code.text);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(Repo.error(e))));
+      }
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  Future<void> _logout() async {
+    await GeoService.stop();
+    await Repo.logout();
+  }
+
+  void _sos() {
+    final now = DateTime.now();
+    if (_lastSos != null && now.difference(_lastSos!).inSeconds < 15) return;
+    _lastSos = now;
+    HapticFeedback.heavyImpact();
+    Navigator.push(context, MaterialPageRoute(builder: (_) => const SosScreen()));
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: Text('أهلاً ${widget.user['name']}'),
+          actions: [IconButton(icon: const Icon(Icons.logout), onPressed: _logout)],
+        ),
+        body: _fid == null ? _joinView() : _linkedView(),
+      );
+
+  Widget _sosCard() => Card(
+        color: const Color(0xFFFFEBEE),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(children: [
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                    backgroundColor: Colors.red.shade700, minimumSize: const Size(0, 56)),
+                onPressed: () => ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('اضغط مطولاً على الزر لإرسال الاستغاثة'))),
+                onLongPress: _sos,
+                icon: const Icon(Icons.emergency),
+                label: const Text('استغاثة (اضغط مطولاً)',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+                'يرسل لولي أمرك رسالة «أنا بخير، محتاج التواصل معكم» مع موقعك وثلاث صور من الكاميرا.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, height: 1.5)),
+          ]),
+        ),
+      );
+
+  Widget _linkedView() {
+    final pending = _events.where((e) => e['synced'] == 0).length;
+    return ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 24), children: [
+      _sosCard(),
+      const SizedBox(height: 12),
+      GradientCard(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Icon(_ok ? Icons.verified_user : Icons.warning_amber_rounded,
+                color: Colors.white, size: 28),
+            const SizedBox(width: 10),
+            Expanded(
+                child: Text(_status,
+                    style: const TextStyle(
+                        color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold))),
+          ]),
+          const SizedBox(height: 12),
+          Text(
+              pending == 0
+                  ? 'المزامنة: كل الأحداث وصلت لولي الأمر ✓'
+                  : 'المزامنة: $pending حدث بانتظار الإرسال',
+              style: const TextStyle(color: Colors.white70)),
+          if (_syncError != null && pending > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                  'تعذر الإرسال الآن وسيُعاد تلقائياً.\n'
+                  '${_syncError!.length > 120 ? _syncError!.substring(0, 120) : _syncError!}',
+                  style: const TextStyle(color: Colors.white60, fontSize: 11)),
+            ),
+          const SizedBox(height: 4),
+          const Text(
+              'ولي أمرك يتابع وصولك ومغادرتك للأماكن المحددة فقط، ولا يرى موقعك في أي وقت آخر.',
+              style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.5)),
+          const SizedBox(height: 14),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            FilledButton.tonal(
+                onPressed: () => _sync(manual: true), child: const Text('مزامنة الآن')),
+            FilledButton.tonal(
+                onPressed: () => _start(force: true), child: const Text('تحديث المواقع')),
+            OutlinedButton(
+              onPressed: openAppSettings,
+              style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.white, side: const BorderSide(color: Colors.white70)),
+              child: const Text('فتح الإعدادات'),
+            ),
+          ]),
+        ]),
+      ),
+      const SizedBox(height: 18),
+      const Text('سجل حركتي', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 10),
+      Card(
+        clipBehavior: Clip.antiAlias,
+        child: _events.isEmpty
+            ? const EmptyState(
+                icon: Icons.swap_vert_circle_outlined,
+                text: 'لا توجد أحداث بعد.\nتظهر هنا عند دخولك أو خروجك من مكان محدد.')
+            : EventsTable(rows: [
+                for (final e in _events)
+                  EvRow(e['type'] as String, e['place_name'] as String,
+                      DateTime.parse(e['at'] as String)),
+              ]),
+      ),
+    ]);
+  }
+
+  Widget _joinView() => Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.link_rounded, size: 56, color: kTeal.withValues(alpha: .6)),
+                const SizedBox(height: 12),
+                const Text('اطلب من ولي أمرك كود الربط وأدخله هنا',
+                    textAlign: TextAlign.center, style: TextStyle(fontSize: 16)),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: _code,
+                  textCapitalization: TextCapitalization.characters,
+                  textAlign: TextAlign.center,
+                  maxLength: 8,
+                  style: const TextStyle(fontSize: 24, letterSpacing: 4),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(onPressed: _busy ? null : _join, child: const Text('ربط')),
+                ),
+              ]),
+            ),
+          ),
+        ),
+      );
+}
