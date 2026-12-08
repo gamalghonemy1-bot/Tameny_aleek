@@ -124,6 +124,15 @@ jobs:
             flutter pub deps --style=compact
           } > versions.txt
           cat versions.txt
+      - name: Use the fixed debug signing key (updates then install over the old app and keep its data)
+        run: |
+          if [ -f debug.keystore ]; then
+            mkdir -p ~/.android
+            cp debug.keystore ~/.android/debug.keystore
+            echo "Using debug.keystore from the repository"
+          else
+            echo "No debug.keystore in the repository: using a random debug key"
+          fi
       - name: Build APK
         run: |
           flutter build apk --debug
