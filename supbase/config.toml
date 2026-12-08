@@ -1,0 +1,5 @@
+project_id = "tameny_aleek"
+
+# The database trigger calls this function without a user JWT; it is protected by the x-push-secret header instead.
+[functions.push]
+verify_jwt = false
