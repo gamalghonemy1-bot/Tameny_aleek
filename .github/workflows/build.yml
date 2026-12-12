@@ -6,6 +6,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Free disk space
         run: |
@@ -124,28 +126,34 @@ jobs:
             flutter pub deps --style=compact
           } > versions.txt
           cat versions.txt
+      - name: Use the fixed debug signing key (updates then install over the old app and keep its data)
+        run: |
+          if [ -f debug.keystore ]; then
+            mkdir -p ~/.android
+            cp debug.keystore ~/.android/debug.keystore
+            echo "Using debug.keystore from the repository"
+          else
+            echo "No debug.keystore in the repository: using a random debug key"
+          fi
       - name: Build APK
         run: |
           flutter build apk --debug
           cp build/app/outputs/flutter-apk/app-debug.apk tammeny.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: build-output
-          path: |
-            tammeny.apk
-            pubspec.lock
-            versions.txt
-
-  smoke-test:
-    name: Launch test on an Android emulator
-    needs: build
-    runs-on: ubuntu-latest
-    outputs:
-      result: ${{ steps.final.outputs.result }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-output
+      # The APK goes to a GitHub Release (does not use the Actions artifact quota).
+      - name: Publish APK as a GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" tammeny.apk versions.txt pubspec.lock \
+            --target "${{ github.sha }}" \
+            --title "Tammeny build ${{ github.run_number }} (launch test: RUNNING)" \
+            --notes "APK built from commit ${{ github.sha }}. Launch test on emulator is running."
+          # keep only the 3 newest releases
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | tail -n +4 | while read -r old; do
+            gh release delete "$old" --cleanup-tag --yes || true
+          done
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -170,59 +178,36 @@ jobs:
           adb exec-out screencap -p > screen.png || true
           EOF
       - uses: reactivecircus/android-emulator-runner@v2
+        continue-on-error: true
         with:
           api-level: 34
           arch: x86_64
           target: google_apis
           disable-animations: true
           script: bash smoke.sh
-      - name: Report
-        id: final
+      - name: Report launch test and update the release title
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           R=$(cat result.txt 2>/dev/null || echo NO_RESULT)
-          echo "result=$R" >> "$GITHUB_OUTPUT"
           {
             echo "## Launch test: $R"
             echo '```'
-            grep -E "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|ClassNotFound|NoSuchMethod|SecurityException|IllegalState|FirebaseApp|Process: com.tammeny" -A 12 logcat_full.txt | head -80 || true
+            grep -E "FATAL EXCEPTION|AndroidRuntime|UnsatisfiedLink|ClassNotFound|NoSuchMethod|SecurityException|IllegalState|FirebaseApp|Process: com.tammeny" -A 12 logcat_full.txt 2>/dev/null | head -80 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Launch test result: $R"
+          gh release edit "build-${{ github.run_number }}" \
+            --title "Tammeny build ${{ github.run_number }} (launch test: $R)" \
+            --notes "APK built from commit ${{ github.sha }}. Launch test on emulator: $R" || true
+      # Small logs only, kept 1 day. Never fails the build if the artifact quota is full.
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: smoke-logs
+          retention-days: 1
           path: |
-            logcat_full.txt
             logcat_crash.txt
-            screen.png
             result.txt
-
-  publish:
-    name: Publish release
-    needs: [build, smoke-test]
-    if: ${{ always() && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-output
-      - name: Publish APK as a GitHub Release
-        run: |
-          TAG="build-${{ github.run_number }}"
-          R="${{ needs.smoke-test.outputs.result }}"
-          [ -z "$R" ] && R="NOT_RUN"
-          gh release create "$TAG" tammeny.apk versions.txt \
-            --target "${{ github.sha }}" \
-            --title "Tammeny build ${{ github.run_number }} (launch test: $R)" \
-            --notes "APK built from commit ${{ github.sha }}. Launch test on emulator: $R"
-          # keep only the 3 newest releases
-          gh release list --limit 100 --json tagName --jq '.[].tagName' | tail -n +4 | while read -r old; do
-            gh release delete "$old" --cleanup-tag --yes || true
-          done
