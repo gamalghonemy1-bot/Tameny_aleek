@@ -135,10 +135,20 @@ jobs:
           else
             echo "No debug.keystore in the repository: using a random debug key"
           fi
-      - name: Build APK
+      - name: Build APK (one small APK per processor type)
         run: |
-          flutter build apk --debug
-          cp build/app/outputs/flutter-apk/app-debug.apk tammeny.apk
+          OUT=build/app/outputs/flutter-apk
+          if flutter build apk --debug --split-per-abi && [ -f "$OUT/app-arm64-v8a-debug.apk" ]; then
+            cp "$OUT/app-arm64-v8a-debug.apk" tammeny.apk
+            cp "$OUT/app-x86_64-debug.apk" tammeny-x86_64.apk
+            if [ -f "$OUT/app-armeabi-v7a-debug.apk" ]; then cp "$OUT/app-armeabi-v7a-debug.apk" tammeny-arm32.apk; fi
+          else
+            echo "split-per-abi did not work; building one big APK instead"
+            flutter build apk --debug
+            cp "$OUT/app-debug.apk" tammeny.apk
+            cp tammeny.apk tammeny-x86_64.apk
+          fi
+          ls -la tammeny*.apk
       # The APK goes to a GitHub Release (does not use the Actions artifact quota).
       - name: Publish APK as a GitHub Release
         env:
@@ -146,7 +156,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" tammeny.apk versions.txt pubspec.lock \
+          ASSETS="tammeny.apk versions.txt pubspec.lock"
+          if [ -f tammeny-arm32.apk ]; then ASSETS="$ASSETS tammeny-arm32.apk"; fi
+          gh release create "$TAG" $ASSETS \
             --target "${{ github.sha }}" \
             --title "Tammeny build ${{ github.run_number }} (launch test: RUNNING)" \
             --notes "APK built from commit ${{ github.sha }}. Launch test on emulator is running."
@@ -164,7 +176,7 @@ jobs:
           cat > smoke.sh <<'EOF'
           #!/usr/bin/env bash
           PKG=com.tammeny.tammeny
-          adb install -r tammeny.apk || { echo "INSTALL_FAILED" > result.txt; exit 0; }
+          adb install -r tammeny-x86_64.apk || { echo "INSTALL_FAILED" > result.txt; exit 0; }
           adb logcat -c
           adb shell monkey -p $PKG -c android.intent.category.LAUNCHER 1
           sleep 25
