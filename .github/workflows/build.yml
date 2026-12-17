@@ -107,8 +107,7 @@ jobs:
                       </intent-filter>
                   </receiver>
                   <service android:name="com.chunkytofustudios.native_geofence.NativeGeofenceForegroundService" android:permission="android.permission.BIND_JOB_SERVICE" android:foregroundServiceType="location" android:exported="true"/>
-                      <service android:name="com.pravera.flutter_foreground_task.service.ForegroundService" android:foregroundServiceType="location" android:exported="false" android:stopWithTask="false"/>
-          """
+              """
           s = s.replace('<application', perms + '<application', 1)
           s = s.replace('</application>', comps + '</application>', 1)
           label = '\u0637\u0645\u0646\u064a \u0639\u0644\u064a\u0643'
@@ -138,20 +137,15 @@ jobs:
           else
             echo "No debug.keystore in the repository: using a random debug key"
           fi
-      - name: Build APK (one small APK per processor type)
+      - name: Build APK (one file that installs on every phone)
         run: |
-          OUT=build/app/outputs/flutter-apk
-          if flutter build apk --debug --split-per-abi && [ -f "$OUT/app-arm64-v8a-debug.apk" ]; then
-            cp "$OUT/app-arm64-v8a-debug.apk" tammeny.apk
-            cp "$OUT/app-x86_64-debug.apk" tammeny-x86_64.apk
-            if [ -f "$OUT/app-armeabi-v7a-debug.apk" ]; then cp "$OUT/app-armeabi-v7a-debug.apk" tammeny-arm32.apk; fi
-          else
-            echo "split-per-abi did not work; building one big APK instead"
-            flutter build apk --debug
-            cp "$OUT/app-debug.apk" tammeny.apk
-            cp tammeny.apk tammeny-x86_64.apk
-          fi
-          ls -la tammeny*.apk
+          # 5000+ keeps the version code above the older per-processor builds, so it installs as an update
+          flutter build apk --debug --build-number=$((5000 + GITHUB_RUN_NUMBER))
+          cp build/app/outputs/flutter-apk/app-debug.apk tammeny.apk
+          unzip -tq tammeny.apk
+          unzip -l tammeny.apk | grep libflutter.so
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --verbose tammeny.apk
+          ls -la tammeny.apk
       - name: Show what the built app really declares (permissions and services)
         run: |
           M=$(find build -path '*merged_manifests*' -name AndroidManifest.xml | head -1)
@@ -169,7 +163,7 @@ jobs:
           for tag in ('service', 'receiver'):
               for m in re.finditer(r'<%s\b(.*?)>' % tag, s, re.S):
                   a = re.sub(r'\s+', ' ', m.group(1))
-                  if 'native_geofence' in a or 'flutter_foreground_task' in a or 'workmanager' in a.lower():
+                  if 'native_geofence' in a or 'workmanager' in a.lower():
                       print(tag, a[:320])
           PY
             echo '```'
@@ -185,10 +179,6 @@ jobs:
           APK="tammeny-${V}-b${{ github.run_number }}.apk"
           cp tammeny.apk "$APK"
           ASSETS="$APK versions.txt pubspec.lock"
-          if [ -f tammeny-arm32.apk ]; then
-            cp tammeny-arm32.apk "tammeny-${V}-b${{ github.run_number }}-arm32.apk"
-            ASSETS="$ASSETS tammeny-${V}-b${{ github.run_number }}-arm32.apk"
-          fi
           gh release create "$TAG" $ASSETS \
             --target "${{ github.sha }}" \
             --title "Tammeny $V build ${{ github.run_number }} (launch test: RUNNING)" \
@@ -207,7 +197,7 @@ jobs:
           cat > smoke.sh <<'EOF'
           #!/usr/bin/env bash
           PKG=com.tammeny.tammeny
-          adb install -r tammeny-x86_64.apk || { echo "INSTALL_FAILED" > result.txt; exit 0; }
+          adb install -r tammeny.apk || { echo "INSTALL_FAILED" > result.txt; exit 0; }
           adb logcat -c
           adb shell monkey -p $PKG -c android.intent.category.LAUNCHER 1
           sleep 25
