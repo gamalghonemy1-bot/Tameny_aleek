@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../branding.dart';
+import '../services/license.dart';
 import '../services/repo.dart';
 import '../widgets.dart';
 
@@ -14,8 +15,33 @@ class _AuthScreenState extends State<AuthScreen> {
   final _email = TextEditingController();
   final _pass = TextEditingController();
   final _invite = TextEditingController();
+  final _phone = TextEditingController();
+  String _device = '';
   bool _register = false, _busy = false;
   String _role = 'parent';
+
+  @override
+  void initState() {
+    super.initState();
+    License.deviceCode().then((d) {
+      if (mounted) setState(() => _device = d);
+    });
+  }
+
+  void _forgot() {
+    showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('نسيت كلمة المرور'),
+        content: const Text(
+            'تواصل مع ملاذ للبرمجيات من رقم تليفونك المسجل، وسنعطيك كلمة مرور جديدة.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('إغلاق')),
+          const FilledButton(onPressed: contactDeveloper, child: Text('تواصل معنا')),
+        ],
+      ),
+    );
+  }
 
   Future<void> _submit() async {
     setState(() => _busy = true);
@@ -23,10 +49,13 @@ class _AuthScreenState extends State<AuthScreen> {
       if (_register) {
         if (_name.text.trim().isEmpty) throw 'اكتب الاسم';
         if (_role == 'parent' && _invite.text.trim().isEmpty) {
-          throw 'اكتب كود الدعوة (احصل عليه من ملاذ للبرمجيات)';
+          throw 'اكتب كود التفعيل (احصل عليه من ملاذ للبرمجيات)';
         }
+        if (_role == 'parent' &&
+            Repo.mobile(_email.text) == null &&
+            _phone.text.trim().isEmpty) throw 'اكتب رقم التليفون';
         await Repo.register(_name.text, _email.text, _pass.text, _role,
-            invite: _invite.text);
+            invite: _invite.text, phone: Repo.mobile(_email.text) ?? _phone.text, device: _device);
       } else {
         await Repo.login(_email.text, _pass.text);
       }
@@ -101,10 +130,11 @@ class _AuthScreenState extends State<AuthScreen> {
                           ],
                           TextField(
                               controller: _email,
+                              onChanged: (_) => setState(() {}),
                               keyboardType: TextInputType.emailAddress,
                               decoration: const InputDecoration(
-                                  labelText: 'البريد الإلكتروني',
-                                  prefixIcon: Icon(Icons.mail_outline))),
+                                  labelText: 'رقم التليفون أو البريد الإلكتروني',
+                                  prefixIcon: Icon(Icons.person_pin_outlined))),
                           const SizedBox(height: 12),
                           TextField(
                               controller: _pass,
@@ -114,11 +144,25 @@ class _AuthScreenState extends State<AuthScreen> {
                                   prefixIcon: Icon(Icons.lock_outline))),
                           if (_register && _role == 'parent') ...[
                             const SizedBox(height: 12),
+                            if (Repo.mobile(_email.text) == null) ...[
+                            TextField(
+                                controller: _phone,
+                                keyboardType: TextInputType.phone,
+                                decoration: const InputDecoration(
+                                    labelText: 'رقم تليفون ولي الأمر',
+                                    prefixIcon: Icon(Icons.phone_outlined))),
+                            const SizedBox(height: 12),
+                            ],
+                            const Text('رقم الجهاز (ابعته للمطوّر)'),
+                            SelectableText(_device,
+                                textDirection: TextDirection.ltr,
+                                style: const TextStyle(fontSize: 20, letterSpacing: 2)),
+                            const SizedBox(height: 12),
                             TextField(
                                 controller: _invite,
                                 textCapitalization: TextCapitalization.characters,
                                 decoration: const InputDecoration(
-                                    labelText: 'كود الدعوة',
+                                    labelText: 'كود التفعيل',
                                     prefixIcon: Icon(Icons.vpn_key_outlined))),
                             Align(
                               alignment: AlignmentDirectional.centerStart,
@@ -127,6 +171,12 @@ class _AuthScreenState extends State<AuthScreen> {
                                   child: const Text('لا تملك كوداً؟ تواصل معنا')),
                             ),
                           ],
+                          if (!_register)
+                            Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: TextButton(
+                                  onPressed: _forgot, child: const Text('نسيت كلمة المرور؟')),
+                            ),
                           const SizedBox(height: 20),
                           SizedBox(
                             width: double.infinity,

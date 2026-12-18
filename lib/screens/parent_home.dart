@@ -7,6 +7,7 @@ import '../services/push.dart';
 import '../services/repo.dart';
 import '../services/speech.dart';
 import '../widgets.dart';
+import 'activation_screen.dart';
 import 'events_screen.dart';
 import 'locations_screen.dart';
 import 'sos_view.dart';
@@ -430,6 +431,12 @@ class _ParentHomeState extends State<ParentHome> {
       appBar: AppBar(
         title: Text(titles[_tab]),
         actions: [
+          IconButton(
+            tooltip: 'حالة الترخيص والتفعيل',
+            icon: const Icon(Icons.verified_user_outlined),
+            onPressed: () => Navigator.push(
+                context, MaterialPageRoute(builder: (_) => const ActivationScreen())),
+          ),
           IconButton(
             tooltip: 'إعدادات الصوت',
             icon: const Icon(Icons.volume_up_outlined),
