@@ -71,7 +71,9 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     }
     if (target == null) {
       final h = hints[id];
-      if (h == 'ENTER') target = true;
+      // The system ring is at least 100 m wide. Leaving it means certainly outside, but
+      // entering it says nothing about a smaller place: that one waits for a precise GPS fix.
+      if (h == 'ENTER' && radius >= 100) target = true;
       if (h == 'EXIT') target = false;
     }
 
@@ -139,6 +141,10 @@ Future<void> geofenceTriggered(GeofenceCallbackParams params) async {
           ? 'EXIT'
           : null;
   if (type == null) return;
+  // Proof for the child's screen that Android woke the app (also when it was closed)
+  try {
+    await LocalDb.setMeta('last_trigger', '${DateTime.now().toIso8601String()}|$type');
+  } catch (_) {}
   final hints = <String, String>{};
   for (final g in params.geofences) {
     hints[g.id] = type;
@@ -146,6 +152,37 @@ Future<void> geofenceTriggered(GeofenceCallbackParams params) async {
   final fix = await _currentFix(hint: params.location);
   await _reconcile(fix: fix, hints: hints);
   await _backgroundSync();
+  // Small places (< 100 m) are watched by a 100 m ring only. When the child crosses that ring
+  // on the way in, follow with fresh GPS readings for a few minutes until he is really inside.
+  if (type == 'ENTER') {
+    final arrived = await _seekSmallPlaces(hints);
+    if (arrived) await _backgroundSync();
+  }
+}
+
+/// Returns true if at least one small place was entered while following the child.
+Future<bool> _seekSmallPlaces(Map<String, String> hints) async {
+  try {
+    final places = await LocalDb.allPlaces();
+    final targets = <String>{};
+    for (final pl in places) {
+      final id = pl['id'] as String;
+      final r = (pl['radius'] as num?)?.toDouble() ?? 0;
+      if (hints[id] == 'ENTER' && r < 100) targets.add(id);
+    }
+    if (targets.isEmpty) return false;
+    final end = DateTime.now().add(const Duration(minutes: 4));
+    while (DateTime.now().isBefore(end)) {
+      await Future.delayed(const Duration(seconds: 10));
+      final fix = await _currentFix(); // real GPS only, no system hint
+      if (fix == null) continue;
+      await _reconcile(fix: fix);
+      for (final id in targets) {
+        if (await LocalDb.insideState(id) == true) return true;
+      }
+    }
+  } catch (_) {}
+  return false;
 }
 
 class GeoService {
@@ -185,17 +222,6 @@ class GeoService {
     } catch (_) {}
   }
 
-  /// Runs about every 15 minutes in the background (WorkManager): refreshes the position,
-  /// repairs missed events and uploads anything pending, even if the app was closed for hours.
-  static Future<void> periodicJob() async {
-    WidgetsFlutterBinding.ensureInitialized();
-    final owner = await LocalDb.owner();
-    if (owner == null) return; // signed out or not a child device
-    await reconcileNow();
-    await _backgroundSync();
-    await LocalDb.setMeta('periodic_run', DateTime.now().toIso8601String());
-  }
-
   /// Re-checks every place against a fresh location (used while the app is open).
   static Future<void> reconcileNow() async {
     if (_busy) return;
@@ -225,7 +251,7 @@ class GeoService {
             location: Location(
                 latitude: (x['lat'] as num).toDouble(),
                 longitude: (x['lng'] as num).toDouble()),
-            radiusMeters: (x['radius_m'] as num).toDouble(),
+            radiusMeters: math.max((x['radius_m'] as num).toDouble(), 100.0),
             triggers: {GeofenceEvent.enter, GeofenceEvent.exit},
             iosSettings: IosGeofenceSettings(initialTrigger: true),
             androidSettings: AndroidGeofenceSettings(

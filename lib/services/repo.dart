@@ -7,16 +7,39 @@ class Repo {
   static String get uid => sb.auth.currentUser!.id;
 
   static Future<void> login(String email, String pass) =>
-      sb.auth.signInWithPassword(email: email.trim(), password: pass);
+      sb.auth.signInWithPassword(email: _account(email), password: pass);
 
   static Future<void> logout() => sb.auth.signOut();
 
+  /// Egyptian mobile in local form (01xxxxxxxxx), or null when the text is not one.
+  static String? mobile(String id) {
+    const ar = '٠١٢٣٤٥٦٧٨٩';
+    var d = id.trim().split('').map((c) => ar.contains(c) ? '${ar.indexOf(c)}' : c).join();
+    d = d.replaceAll(RegExp(r'[\s\-()+]'), '');
+    if (d.startsWith('0020')) d = d.substring(4);
+    if (d.startsWith('20') && d.length == 12) d = d.substring(2);
+    if (d.startsWith('1') && d.length == 10) d = '0$d';
+    return RegExp(r'^01\d{9}$').hasMatch(d) ? d : null;
+  }
+
+  /// Phone accounts are stored under an internal address, so no SMS service is needed.
+  static String _account(String id) {
+    final m = mobile(id);
+    if (m != null) return '$m@phone.tammeny.app';
+    if (!id.contains('@')) throw 'اكتب رقم تليفون صحيح أو بريداً إلكترونياً';
+    return id.trim();
+  }
+
   static Future<void> register(String name, String email, String pass, String role,
-      {String invite = ''}) async {
-    final r = await sb.auth.signUp(email: email.trim(), password: pass, data: {
+      {String invite = '', String phone = '', String device = ''}) async {
+    final r = await sb.auth.signUp(email: _account(email), password: pass, data: {
       'name': name.trim(),
       'role': role,
-      if (role == 'parent') 'invite_code': invite.trim(),
+      if (role == 'parent') ...{
+        'invite_code': invite.trim(),
+        'phone': phone.trim(),
+        'device_code': device,
+      },
     });
     if (r.session == null) {
       throw 'تم إرسال رسالة تأكيد على بريدك، أكّده ثم سجّل الدخول';
@@ -195,15 +218,18 @@ class Repo {
     if (e is AuthException) {
       final m = e.message.toLowerCase();
       if (m.contains('database error saving new user')) {
-        return 'تعذّر إنشاء الحساب. تأكد من كود الدعوة (قد يكون غير صحيح أو مستخدم أو منتهي)';
+        return 'تعذّر إنشاء الحساب. تأكد من كود التفعيل، وأنه صادر لنفس رقم التليفون ورقم الجهاز';
       }
-      if (m.contains('invalid login')) return 'البريد أو كلمة المرور غير صحيحة';
-      if (m.contains('already registered')) return 'هذا البريد مسجّل من قبل';
+      if (m.contains('invalid login')) return 'بيانات الدخول أو كلمة المرور غير صحيحة';
+      if (m.contains('already registered')) return 'هذا الرقم أو البريد مسجّل من قبل';
       if (m.contains('password should')) return 'كلمة المرور ضعيفة (6 أحرف على الأقل)';
       if (m.contains('not confirmed')) return 'البريد غير مؤكَّد';
       return 'خطأ دخول: ${e.message}';
     }
     final t = e.toString();
+    if (t.contains('children limit')) {
+      return 'وصل ولي الأمر للحد الأقصى من الأبناء، تواصل مع المطوّر';
+    }
     return 'خطأ: ${t.length > 220 ? t.substring(0, 220) : t}';
   }
 }
