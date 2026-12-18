@@ -4,6 +4,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'branding.dart';
 import 'config.dart';
+import 'screens/activation_screen.dart';
 import 'screens/auth_screen.dart';
 import 'screens/child_home.dart';
 import 'screens/parent_home.dart';
@@ -148,7 +149,9 @@ class Gate extends StatelessWidget {
                 return _Loading(info: 'لم يُعثر على ملف شخصي لهذا الحساب\nالمعرّف: ${s.user.id}');
               }
               if (p['_error'] != null) return _Loading(info: 'خطأ: ${p['_error']}');
-              return p['role'] == 'parent' ? ParentHome(user: p) : ChildHome(user: p);
+              return p['role'] == 'parent'
+                  ? LicenseGate(fid: p['family_id'] as String, child: ParentHome(user: p))
+                  : ChildHome(user: p);
             },
           );
         },

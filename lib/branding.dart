@@ -9,7 +9,7 @@ const kEngineer = 'م. جمال غنيمي';
 const kPhoneLocal = '01027488896';
 const kWhatsApp = '201027488896';
 const kGold = Color(0xFFE6B85C);
-const kVersion = 'v13';
+const kVersion = 'v19';
 
 /// Lets the branding bar (which sits above the app Navigator) show snack bars.
 final messengerKey = GlobalKey<ScaffoldMessengerState>();
