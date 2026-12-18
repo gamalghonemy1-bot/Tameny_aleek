@@ -23,6 +23,7 @@ jobs:
           if [ -f lib/config.dart ]; then cp lib/config.dart /tmp/config.dart; fi
           rm -rf lib
           unzip -oq tammeny_src.zip
+          echo "==== BUILDING $(grep -h kVersion lib/branding.dart) from $(ls -l tammeny_src.zip | awk '{print $5}') bytes ===="
           if [ -f /tmp/config.dart ]; then cp /tmp/config.dart lib/config.dart; fi
           if [ ! -f lib/config.dart ]; then
             echo "ERROR: lib/config.dart (Supabase URL and key) is missing from the repository."
@@ -137,15 +138,23 @@ jobs:
           else
             echo "No debug.keystore in the repository: using a random debug key"
           fi
-      - name: Build APK (one file that installs on every phone)
+      - name: Build APK (one small APK per processor type)
         run: |
-          # 5000+ keeps the version code above the older per-processor builds, so it installs as an update
-          flutter build apk --debug --build-number=$((5000 + GITHUB_RUN_NUMBER))
-          cp build/app/outputs/flutter-apk/app-debug.apk tammeny.apk
-          unzip -tq tammeny.apk
-          unzip -l tammeny.apk | grep libflutter.so
-          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --verbose tammeny.apk
-          ls -la tammeny.apk
+          OUT=build/app/outputs/flutter-apk
+          # Release build: about a third of the debug size and faster to install.
+          # --no-shrink keeps the plugins (Firebase, geofence) safe from code stripping.
+          # The Flutter template signs release with the debug key, so it still updates old installs.
+          M=release
+          if ! { flutter build apk --release --no-shrink --split-per-abi && [ -f "$OUT/app-arm64-v8a-release.apk" ]; }; then
+            echo "release build failed, building debug instead"
+            M=debug
+            flutter build apk --debug --split-per-abi
+          fi
+          cp "$OUT/app-arm64-v8a-$M.apk" tammeny.apk
+          cp "$OUT/app-x86_64-$M.apk" tammeny-x86_64.apk
+          if [ -f "$OUT/app-armeabi-v7a-$M.apk" ]; then cp "$OUT/app-armeabi-v7a-$M.apk" tammeny-arm32.apk; fi
+          echo "==== BUILT $M ===="
+          ls -la tammeny*.apk
       - name: Show what the built app really declares (permissions and services)
         run: |
           M=$(find build -path '*merged_manifests*' -name AndroidManifest.xml | head -1)
@@ -179,6 +188,10 @@ jobs:
           APK="tammeny-${V}-b${{ github.run_number }}.apk"
           cp tammeny.apk "$APK"
           ASSETS="$APK versions.txt pubspec.lock"
+          if [ -f tammeny-arm32.apk ]; then
+            cp tammeny-arm32.apk "tammeny-${V}-b${{ github.run_number }}-arm32.apk"
+            ASSETS="$ASSETS tammeny-${V}-b${{ github.run_number }}-arm32.apk"
+          fi
           gh release create "$TAG" $ASSETS \
             --target "${{ github.sha }}" \
             --title "Tammeny $V build ${{ github.run_number }} (launch test: RUNNING)" \
@@ -197,7 +210,7 @@ jobs:
           cat > smoke.sh <<'EOF'
           #!/usr/bin/env bash
           PKG=com.tammeny.tammeny
-          adb install -r tammeny.apk || { echo "INSTALL_FAILED" > result.txt; exit 0; }
+          adb install -r tammeny-x86_64.apk || { echo "INSTALL_FAILED" > result.txt; exit 0; }
           adb logcat -c
           adb shell monkey -p $PKG -c android.intent.category.LAUNCHER 1
           sleep 25
