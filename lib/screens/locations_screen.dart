@@ -114,8 +114,16 @@ class _AddDialogState extends State<_AddDialog> {
       if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) {
         throw 'اسمح للتطبيق بالوصول إلى الموقع';
       }
+      try {
+        if (await Geolocator.getLocationAccuracy() == LocationAccuracyStatus.reduced) {
+          await Geolocator.openAppSettings();
+          throw 'فعّل «استخدام الموقع الدقيق» من إعدادات التطبيق ← الأذونات ← الموقع ثم ارجع';
+        }
+      } on String {
+        rethrow;
+      } catch (_) {}
       final pos = await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(accuracy: LocationAccuracy.high));
+          locationSettings: const LocationSettings(accuracy: LocationAccuracy.best));
       _lat.text = pos.latitude.toStringAsFixed(6);
       _lng.text = pos.longitude.toStringAsFixed(6);
     } catch (e) {
