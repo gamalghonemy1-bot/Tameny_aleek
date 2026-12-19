@@ -33,7 +33,7 @@ Future<_Fix?> _currentFix({Location? hint}) async {
 ///  - A reliable GPS fix (accuracy <= 100 m) wins over the system's hint:
 ///      inside when distance <= radius, outside when distance >= radius + margin,
 ///      and in between (the boundary zone) nothing changes (hysteresis against GPS jitter).
-///  - In the boundary zone, or without a reliable fix, the system's report decides.
+///  - Without a reliable fix, the system's report decides, but only after the anti-flapping checks.
 ///  - Because every place is re-evaluated each time, a missed event is repaired by the next one.
 Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async {
   final owner = await LocalDb.owner();
@@ -56,11 +56,13 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     final f = fix;
     double? dist;
     bool? target; // true = inside, false = outside, null = undecided
+    var reliable = false; // true when a trusted GPS fix was available
     if (f != null) {
       dist = Geolocator.distanceBetween(lat, lng, f.lat, f.lng);
       // Small places need a sharper fix: a 20 m place cannot be judged with a 90 m error.
       final gate = radius < 100 ? math.max(radius, 30.0) : 100.0;
       if (f.acc <= gate) {
+        reliable = true;
         final margin = math.max(40.0, f.acc);
         if (dist <= radius) {
           target = true;
@@ -69,26 +71,61 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
         }
       }
     }
-    if (target == null) {
+    // The system report is only used when there is NO reliable fix. In the boundary zone a
+    // reliable fix means "no change" (it must not be overridden by a jittery system report),
+    // and a report on its own must pass the anti-flapping checks.
+    if (target == null && !reliable) {
       final h = hints[id];
-      // The system ring is at least 100 m wide. Leaving it means certainly outside, but
-      // entering it says nothing about a smaller place: that one waits for a precise GPS fix.
-      if (h == 'ENTER' && radius >= 100) target = true;
+      if (h == 'ENTER') target = true;
       if (h == 'EXIT') target = false;
+      if (target != null && target != wasInside &&
+          await _hintBlocked(id, lat, lng, radius, target)) {
+        target = null;
+      }
     }
 
     bool? nowInside = wasInside;
     if (target == true && wasInside != true) {
       await LocalDb.addEvent(id, name, 'ENTER', f?.lat, f?.lng);
+      await LocalDb.setMeta('chg_$id', '${DateTime.now().millisecondsSinceEpoch}');
       nowInside = true;
     } else if (target == false) {
       if (wasInside == true) {
         await LocalDb.addEvent(id, name, 'EXIT', f?.lat, f?.lng);
+        await LocalDb.setMeta('chg_$id', '${DateTime.now().millisecondsSinceEpoch}');
       }
       nowInside = false;
     }
     await LocalDb.setInside(id, nowInside, dist, f?.acc);
   }
+}
+
+/// Anti-flapping for decisions that rest only on the system's report (no reliable GPS fix),
+/// which jumps in and out indoors. Returns true when the change must be ignored:
+///  - the place changed state less than 10 minutes ago, or
+///  - an EXIT report contradicts a good fix (accuracy <= 50 m) taken in the last 10 minutes
+///    that was inside the place.
+Future<bool> _hintBlocked(
+    String id, double lat, double lng, double radius, bool toInside) async {
+  try {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final last = int.tryParse(await LocalDb.getMeta('chg_$id') ?? '') ?? 0;
+    if (now - last < 10 * 60 * 1000) return true;
+    if (!toInside) {
+      final raw = await LocalDb.getMeta('last_fix');
+      final p = raw?.split('|');
+      if (p != null && p.length >= 4) {
+        final acc = double.tryParse(p[2]) ?? 999;
+        final ts = int.tryParse(p[3]) ?? 0;
+        if (acc <= 50 && now - ts < 10 * 60 * 1000) {
+          final d = Geolocator.distanceBetween(
+              lat, lng, double.parse(p[0]), double.parse(p[1]));
+          if (d <= radius) return true;
+        }
+      }
+    }
+  } catch (_) {}
+  return false;
 }
 
 /// Uploads unsynced events right away, even when the app is closed (if there is internet).
@@ -141,10 +178,6 @@ Future<void> geofenceTriggered(GeofenceCallbackParams params) async {
           ? 'EXIT'
           : null;
   if (type == null) return;
-  // Proof for the child's screen that Android woke the app (also when it was closed)
-  try {
-    await LocalDb.setMeta('last_trigger', '${DateTime.now().toIso8601String()}|$type');
-  } catch (_) {}
   final hints = <String, String>{};
   for (final g in params.geofences) {
     hints[g.id] = type;
@@ -152,37 +185,6 @@ Future<void> geofenceTriggered(GeofenceCallbackParams params) async {
   final fix = await _currentFix(hint: params.location);
   await _reconcile(fix: fix, hints: hints);
   await _backgroundSync();
-  // Small places (< 100 m) are watched by a 100 m ring only. When the child crosses that ring
-  // on the way in, follow with fresh GPS readings for a few minutes until he is really inside.
-  if (type == 'ENTER') {
-    final arrived = await _seekSmallPlaces(hints);
-    if (arrived) await _backgroundSync();
-  }
-}
-
-/// Returns true if at least one small place was entered while following the child.
-Future<bool> _seekSmallPlaces(Map<String, String> hints) async {
-  try {
-    final places = await LocalDb.allPlaces();
-    final targets = <String>{};
-    for (final pl in places) {
-      final id = pl['id'] as String;
-      final r = (pl['radius'] as num?)?.toDouble() ?? 0;
-      if (hints[id] == 'ENTER' && r < 100) targets.add(id);
-    }
-    if (targets.isEmpty) return false;
-    final end = DateTime.now().add(const Duration(minutes: 4));
-    while (DateTime.now().isBefore(end)) {
-      await Future.delayed(const Duration(seconds: 10));
-      final fix = await _currentFix(); // real GPS only, no system hint
-      if (fix == null) continue;
-      await _reconcile(fix: fix);
-      for (final id in targets) {
-        if (await LocalDb.insideState(id) == true) return true;
-      }
-    }
-  } catch (_) {}
-  return false;
 }
 
 class GeoService {
@@ -222,6 +224,17 @@ class GeoService {
     } catch (_) {}
   }
 
+  /// Runs about every 15 minutes in the background (WorkManager): refreshes the position,
+  /// repairs missed events and uploads anything pending, even if the app was closed for hours.
+  static Future<void> periodicJob() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    final owner = await LocalDb.owner();
+    if (owner == null) return; // signed out or not a child device
+    await reconcileNow();
+    await _backgroundSync();
+    await LocalDb.setMeta('periodic_run', DateTime.now().toIso8601String());
+  }
+
   /// Re-checks every place against a fresh location (used while the app is open).
   static Future<void> reconcileNow() async {
     if (_busy) return;
@@ -251,7 +264,7 @@ class GeoService {
             location: Location(
                 latitude: (x['lat'] as num).toDouble(),
                 longitude: (x['lng'] as num).toDouble()),
-            radiusMeters: math.max((x['radius_m'] as num).toDouble(), 100.0),
+            radiusMeters: (x['radius_m'] as num).toDouble(),
             triggers: {GeofenceEvent.enter, GeofenceEvent.exit},
             iosSettings: IosGeofenceSettings(initialTrigger: true),
             androidSettings: AndroidGeofenceSettings(
