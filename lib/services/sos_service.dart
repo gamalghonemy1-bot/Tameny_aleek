@@ -42,7 +42,7 @@ class SosService {
       if (p == LocationPermission.denied || p == LocationPermission.deniedForever) return null;
       return await Geolocator.getCurrentPosition(
           locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 8)));
+              accuracy: LocationAccuracy.best, timeLimit: Duration(seconds: 8)));
     } catch (_) {
       return null;
     }

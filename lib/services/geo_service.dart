@@ -21,7 +21,7 @@ Future<_Fix?> _currentFix({Location? hint}) async {
   try {
     final p = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 12)));
+            accuracy: LocationAccuracy.best, timeLimit: Duration(seconds: 12)));
     return _Fix(p.latitude, p.longitude, p.accuracy);
   } catch (_) {}
   if (hint != null) return _Fix(hint.latitude, hint.longitude, 80);
@@ -33,7 +33,7 @@ Future<_Fix?> _currentFix({Location? hint}) async {
 ///  - A reliable GPS fix (accuracy <= 100 m) wins over the system's hint:
 ///      inside when distance <= radius, outside when distance >= radius + margin,
 ///      and in between (the boundary zone) nothing changes (hysteresis against GPS jitter).
-///  - Without a reliable fix, the system's report decides, but only after the anti-flapping checks.
+///  - In the boundary zone, or without a reliable fix, the system's report decides.
 ///  - Because every place is re-evaluated each time, a missed event is repaired by the next one.
 Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async {
   final owner = await LocalDb.owner();
@@ -56,13 +56,11 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     final f = fix;
     double? dist;
     bool? target; // true = inside, false = outside, null = undecided
-    var reliable = false; // true when a trusted GPS fix was available
     if (f != null) {
       dist = Geolocator.distanceBetween(lat, lng, f.lat, f.lng);
       // Small places need a sharper fix: a 20 m place cannot be judged with a 90 m error.
       final gate = radius < 100 ? math.max(radius, 30.0) : 100.0;
       if (f.acc <= gate) {
-        reliable = true;
         final margin = math.max(40.0, f.acc);
         if (dist <= radius) {
           target = true;
@@ -71,61 +69,24 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
         }
       }
     }
-    // The system report is only used when there is NO reliable fix. In the boundary zone a
-    // reliable fix means "no change" (it must not be overridden by a jittery system report),
-    // and a report on its own must pass the anti-flapping checks.
-    if (target == null && !reliable) {
+    if (target == null) {
       final h = hints[id];
       if (h == 'ENTER') target = true;
       if (h == 'EXIT') target = false;
-      if (target != null && target != wasInside &&
-          await _hintBlocked(id, lat, lng, radius, target)) {
-        target = null;
-      }
     }
 
     bool? nowInside = wasInside;
     if (target == true && wasInside != true) {
       await LocalDb.addEvent(id, name, 'ENTER', f?.lat, f?.lng);
-      await LocalDb.setMeta('chg_$id', '${DateTime.now().millisecondsSinceEpoch}');
       nowInside = true;
     } else if (target == false) {
       if (wasInside == true) {
         await LocalDb.addEvent(id, name, 'EXIT', f?.lat, f?.lng);
-        await LocalDb.setMeta('chg_$id', '${DateTime.now().millisecondsSinceEpoch}');
       }
       nowInside = false;
     }
     await LocalDb.setInside(id, nowInside, dist, f?.acc);
   }
-}
-
-/// Anti-flapping for decisions that rest only on the system's report (no reliable GPS fix),
-/// which jumps in and out indoors. Returns true when the change must be ignored:
-///  - the place changed state less than 10 minutes ago, or
-///  - an EXIT report contradicts a good fix (accuracy <= 50 m) taken in the last 10 minutes
-///    that was inside the place.
-Future<bool> _hintBlocked(
-    String id, double lat, double lng, double radius, bool toInside) async {
-  try {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final last = int.tryParse(await LocalDb.getMeta('chg_$id') ?? '') ?? 0;
-    if (now - last < 10 * 60 * 1000) return true;
-    if (!toInside) {
-      final raw = await LocalDb.getMeta('last_fix');
-      final p = raw?.split('|');
-      if (p != null && p.length >= 4) {
-        final acc = double.tryParse(p[2]) ?? 999;
-        final ts = int.tryParse(p[3]) ?? 0;
-        if (acc <= 50 && now - ts < 10 * 60 * 1000) {
-          final d = Geolocator.distanceBetween(
-              lat, lng, double.parse(p[0]), double.parse(p[1]));
-          if (d <= radius) return true;
-        }
-      }
-    }
-  } catch (_) {}
-  return false;
 }
 
 /// Uploads unsynced events right away, even when the app is closed (if there is internet).
@@ -194,6 +155,13 @@ class GeoService {
   static Future<String?> ensurePermissions() async {
     final loc = await Permission.location.request();
     if (!loc.isGranted) return 'اسمح للتطبيق بالوصول إلى الموقع';
+    // Android 12+: the user may have granted only "approximate" location.
+    try {
+      if (await Geolocator.getLocationAccuracy() == LocationAccuracyStatus.reduced) {
+        await openAppSettings();
+        return 'فعّل «استخدام الموقع الدقيق» من إعدادات التطبيق ← الأذونات ← الموقع';
+      }
+    } catch (_) {}
     final always = await Permission.locationAlways.request();
     if (!always.isGranted) {
       return 'اختر «السماح طوال الوقت» لإذن الموقع من إعدادات التطبيق';
