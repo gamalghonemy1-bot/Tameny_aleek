@@ -18,6 +18,8 @@ class _SignalBarState extends State<SignalBar> {
   int? _ageSec;
   String _src = '';
   int _pending = 0;
+  String _log = '';
+  bool _showLog = false;
   Timer? _t;
 
   @override
@@ -48,6 +50,7 @@ class _SignalBarState extends State<SignalBar> {
         if (a != null && a >= 0) acc = a;
         src = p[2];
       }
+      final dlog = (await LocalDb.getMeta('dlog')) ?? '';
       var pending = 0;
       try {
         pending = (await LocalDb.unsynced(Repo.uid)).length;
@@ -59,6 +62,7 @@ class _SignalBarState extends State<SignalBar> {
         _ageSec = age;
         _src = src;
         _pending = pending;
+        _log = dlog;
       });
     } catch (_) {}
   }
@@ -100,6 +104,15 @@ class _SignalBarState extends State<SignalBar> {
         row(Icons.update, 'آخر تحديث للموقع: ${_ago(_ageSec!)}${stale ? ' — قد لا يكون محدّثاً' : ''}',
             warn: stale),
       if (_pending > 0) row(Icons.cloud_upload_outlined, '$_pending حدث بانتظار الإرسال', warn: true),
+      TextButton(
+        style: TextButton.styleFrom(padding: EdgeInsets.zero, minimumSize: const Size(0, 26)),
+        onPressed: () => setState(() => _showLog = !_showLog),
+        child: Text(_showLog ? 'إخفاء سجل القرارات' : 'عرض سجل القرارات (للتشخيص)',
+            style: const TextStyle(fontSize: 11, color: Colors.white60)),
+      ),
+      if (_showLog)
+        Text(_log.isEmpty ? 'لا توجد قرارات مسجلة بعد' : _log.split('\n').reversed.take(12).join('\n'),
+            style: const TextStyle(fontSize: 10, color: Colors.white60, height: 1.5)),
     ]);
   }
 }
