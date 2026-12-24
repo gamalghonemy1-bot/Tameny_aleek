@@ -7,7 +7,6 @@ import '../services/push.dart';
 import '../services/repo.dart';
 import '../services/speech.dart';
 import '../widgets.dart';
-import 'activation_screen.dart';
 import 'events_screen.dart';
 import 'locations_screen.dart';
 import 'sos_view.dart';
@@ -283,8 +282,11 @@ class _ParentHomeState extends State<ParentHome> {
         Text('أقرب مكان: $nearest', style: const TextStyle(fontSize: 12, color: Colors.grey)),
       Text(
         'آخر تحديث: $ago${acc != null ? ' • الدقة ±$acc م' : ''}'
+        '${(acc != null && acc > 100) ? ' • الدقة ضعيفة (مبنى أو شبكة ضعيفة)' : ''}'
         '${stale ? ' • قد لا يكون محدّثاً' : ''}',
-        style: TextStyle(fontSize: 11, color: stale ? Colors.orange.shade800 : Colors.grey),
+        style: TextStyle(
+            fontSize: 11,
+            color: (stale || (acc != null && acc > 100)) ? Colors.orange.shade800 : Colors.grey),
       ),
       TextButton.icon(
         style: TextButton.styleFrom(
@@ -431,12 +433,6 @@ class _ParentHomeState extends State<ParentHome> {
       appBar: AppBar(
         title: Text(titles[_tab]),
         actions: [
-          IconButton(
-            tooltip: 'حالة الترخيص والتفعيل',
-            icon: const Icon(Icons.verified_user_outlined),
-            onPressed: () => Navigator.push(
-                context, MaterialPageRoute(builder: (_) => const ActivationScreen())),
-          ),
           IconButton(
             tooltip: 'إعدادات الصوت',
             icon: const Icon(Icons.volume_up_outlined),
