@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:native_geofence/native_geofence.dart';
 import 'package:network_info_plus/network_info_plus.dart';
+import 'package:sensors_plus/sensors_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../config.dart';
@@ -39,8 +40,8 @@ Future<_Fix?> _currentFix({Location? hint}) async {
     }
   } catch (_) {}
   if (hint != null) {
-    await LocalDb.setMeta('fix_info', '$now|80|hint');
-    return _Fix(hint.latitude, hint.longitude, 80);
+    await LocalDb.setMeta('fix_info', '$now|150|hint');
+    return _Fix(hint.latitude, hint.longitude, 150);
   }
   await LocalDb.setMeta('fix_info', '$now|-1|none');
   return null;
@@ -111,6 +112,7 @@ Future<_Fix?> _sane(_Fix? f) async {
           final still = f.speed != null && f.speed! < 0.5;
           if (d > acc + f.acc + 60 * dt + 150 || (still && d > math.max(100.0, acc + f.acc + 50))) {
             await LocalDb.setMeta('jump_rejected', '$now|${d.round()}|${dt.round()}');
+            await _log('قراءة مرفوضة: قفزة ${d.round()} م في ${dt.round()} ث');
             return null;
           }
         }
@@ -121,15 +123,44 @@ Future<_Fix?> _sane(_Fix? f) async {
   return _smooth(f);
 }
 
-/// Dwell time: a change decided by GPS must be seen again after this long before it is recorded.
+/// Dwell time before a change decided by GPS is recorded: arriving is cheap, LEAVING needs more proof.
 const _dwellMs = 12000;
+const _exitDwellMs = 40000;
+int _recheckMs = 14000; // how long _reconcileConfirmed waits before the second look
+
+/// Last 25 decisions, kept so the reason behind any event can be read on the child's screen.
+Future<void> _log(String m) async {
+  try {
+    final old =
+        ((await LocalDb.getMeta('dlog')) ?? '').split('\n').where((e) => e.isNotEmpty).toList();
+    old.add('${DateTime.now().toIso8601String().substring(11, 19)} $m');
+    await LocalDb.setMeta('dlog', (old.length > 25 ? old.sublist(old.length - 25) : old).join('\n'));
+  } catch (_) {}
+}
+
+/// Samples the accelerometer for 3 s. true = the phone is lying still, false = it is moving,
+/// null = unknown (sensor unavailable): unknown never blocks anything.
+Future<bool?> _isStill() async {
+  try {
+    final samples = <double>[];
+    final sub = userAccelerometerEventStream(samplingPeriod: const Duration(milliseconds: 100))
+        .listen((e) => samples.add(math.sqrt(e.x * e.x + e.y * e.y + e.z * e.z)));
+    await Future.delayed(const Duration(seconds: 3));
+    await sub.cancel();
+    if (samples.length < 10) return null;
+    final rms = math.sqrt(samples.map((v) => v * v).reduce((a, b) => a + b) / samples.length);
+    return rms < 0.15;
+  } catch (_) {
+    return null;
+  }
+}
 
 /// Reconciles, and when a change is still waiting for confirmation (ENTERING / EXITING),
 /// waits a few seconds, takes a new fix and checks again.
 Future<void> _reconcileConfirmed({_Fix? fix, Map<String, String> hints = const {}}) async {
   final again = await _reconcile(fix: fix, hints: hints);
   if (again) {
-    await Future.delayed(const Duration(seconds: 14));
+    await Future.delayed(Duration(milliseconds: _recheckMs));
     final f2 = await _currentFix();
     await _reconcile(fix: f2, hints: hints);
   }
@@ -172,8 +203,11 @@ Future<bool> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
       // Small places need a sharper fix: a 20 m place cannot be judged with a 90 m error.
       final gate = radius < 100 ? math.max(radius, 30.0) : 100.0;
       if (f.acc <= gate) {
-        final margin = math.max(40.0, f.acc);
-        if (dist <= radius) {
+        final margin = math.max(40.0, 2 * f.acc);
+        // Arriving is judged with the uncertainty of the reading in mind: a fix that says
+        // "just outside" but may be off by its own accuracy counts as inside (a missed arrival
+        // is worse than an early one). The band is always narrower than the leaving margin.
+        if (dist <= radius + math.min(f.acc, 50.0)) {
           target = true;
           viaFix = true;
         } else if (dist >= radius + margin) {
@@ -185,7 +219,17 @@ Future<bool> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     if (target == null) {
       final h = hints[id];
       if (h == 'ENTER') target = true;
-      if (h == 'EXIT') target = false;
+      if (h == 'EXIT') {
+        if (wasInside == true) {
+          // The system's own geofence drifts with the same weak network location, so an EXIT
+          // report alone never records a departure: it only asks for a fresh, reliable look.
+          needsRecheck = true;
+          _recheckMs = 20000;
+          await _log('EXIT من النظام لـ $name تجاهلته (لا قراءة موثوقة)');
+        } else {
+          target = false;
+        }
+      }
     }
 
     // Wi-Fi of the place: connected to its router = inside, whatever the GPS says.
@@ -199,19 +243,32 @@ Future<bool> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     // (pending = ENTERING / EXITING). The pending mark expires after 10 minutes.
     final pk = 'pend_$id';
     if (viaFix && target != null && target != wasInside) {
+      final want = target;
+      final dwell = want ? _dwellMs : _exitDwellMs;
       final now = DateTime.now().millisecondsSinceEpoch;
       final p = ((await LocalDb.getMeta(pk)) ?? '').split('|');
       int? first;
-      if (p.length == 2 && p[0] == (target ? '1' : '0')) first = int.tryParse(p[1]);
+      if (p.length == 2 && p[0] == (want ? '1' : '0')) first = int.tryParse(p[1]);
       if (first == null || now - first > 600000) {
-        await LocalDb.setMeta(pk, '${target ? 1 : 0}|$now');
+        await LocalDb.setMeta(pk, '${want ? 1 : 0}|$now');
         needsRecheck = true;
+        _recheckMs = want ? _dwellMs + 2000 : _exitDwellMs + 2000;
+        await _log('${want ? 'دخول' : 'خروج'} محتمل لـ $name (بُعد ${dist?.round()} م، دقة ±${f?.acc.round()}) بانتظار التأكيد');
         target = null;
-      } else if (now - first < _dwellMs) {
+      } else if (now - first < dwell) {
         needsRecheck = true;
+        _recheckMs = dwell - (now - first) + 2000;
         target = null;
       } else {
         await LocalDb.setMeta(pk, '');
+        // Leaving while the phone lies perfectly still, and only a little way outside = GPS drift.
+        if (!want && wasInside == true && dist != null && dist < radius + 500) {
+          final still = await _isStill();
+          if (still == true) {
+            await _log('خروج لـ $name مرفوض: الجهاز ثابت (بُعد ${dist.round()} م) = انحراف GPS');
+            target = null;
+          }
+        }
       }
     } else if (viaFix && (await LocalDb.getMeta(pk) ?? '').isNotEmpty) {
       await LocalDb.setMeta(pk, '');
@@ -220,10 +277,12 @@ Future<bool> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     bool? nowInside = wasInside;
     if (target == true && wasInside != true) {
       await LocalDb.addEvent(id, name, 'ENTER', f?.lat, f?.lng);
+      await _log('وصل $name (بُعد ${dist?.round()} م، دقة ±${f?.acc.round()}، ${viaFix ? 'GPS' : 'نظام/واي فاي'})');
       nowInside = true;
     } else if (target == false) {
       if (wasInside == true) {
         await LocalDb.addEvent(id, name, 'EXIT', f?.lat, f?.lng);
+        await _log('غادر $name (بُعد ${dist?.round()} م، دقة ±${f?.acc.round()}، ${viaFix ? 'GPS' : 'نظام'})');
       }
       nowInside = false;
     }
