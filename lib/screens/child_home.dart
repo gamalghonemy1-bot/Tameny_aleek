@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
+import '../signal_bar.dart';
 import '../services/bg_sync.dart';
 import '../services/geo_service.dart';
 import '../services/local_db.dart';
@@ -379,6 +380,8 @@ class _ChildHomeState extends State<ChildHome> {
             ),
           const SizedBox(height: 4),
           Text(_bgText(), style: const TextStyle(color: Colors.white60, fontSize: 11)),
+          const SizedBox(height: 6),
+          const SignalBar(),
           const SizedBox(height: 4),
           const Text(
               'ولي أمرك يتابع وصولك ومغادرتك للأماكن المحددة فقط، ولا يرى موقعك في أي وقت آخر.',
