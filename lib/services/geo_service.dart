@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/widgets.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:native_geofence/native_geofence.dart';
+import 'package:network_info_plus/network_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../config.dart';
@@ -13,7 +14,8 @@ class _Fix {
   final double lat;
   final double lng;
   final double acc;
-  const _Fix(this.lat, this.lng, this.acc);
+  final double? speed; // m/s, null when unknown
+  const _Fix(this.lat, this.lng, this.acc, [this.speed]);
 }
 
 /// Current position: a fresh GPS reading, or the location the system reported with the event.
@@ -22,10 +24,97 @@ Future<_Fix?> _currentFix({Location? hint}) async {
     final p = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
             accuracy: LocationAccuracy.best, timeLimit: Duration(seconds: 12)));
-    return _Fix(p.latitude, p.longitude, p.accuracy);
+    return _Fix(p.latitude, p.longitude, p.accuracy, p.speed >= 0 ? p.speed : null);
   } catch (_) {}
   if (hint != null) return _Fix(hint.latitude, hint.longitude, 80);
   return null;
+}
+
+/// Kalman smoothing of the position: a weighted average where accurate fixes count more.
+/// When the phone is (almost) still the filter trusts its old estimate more, so GPS wander
+/// while standing in one place is flattened. Restarts when the last estimate is older than 2 min.
+Future<_Fix> _smooth(_Fix f) async {
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final still = f.speed != null && f.speed! < 0.6;
+  final q = still ? 0.3 : 3.0; // process noise, m/s
+  final acc = math.max(f.acc, 3.0);
+  try {
+    final p = ((await LocalDb.getMeta('kf')) ?? '').split('|');
+    if (p.length == 4) {
+      final lat0 = double.tryParse(p[0]);
+      final lng0 = double.tryParse(p[1]);
+      final v0 = double.tryParse(p[2]);
+      final ts = int.tryParse(p[3]);
+      if (lat0 != null && lng0 != null && v0 != null && ts != null) {
+        final dt = (now - ts) / 1000.0;
+        if (dt > 0 && dt <= 120) {
+          final v1 = v0 + dt * q * q;
+          final k = v1 / (v1 + acc * acc);
+          final la = lat0 + k * (f.lat - lat0);
+          final ln = lng0 + k * (f.lng - lng0);
+          final v2 = (1 - k) * v1;
+          await LocalDb.setMeta('kf', '$la|$ln|$v2|$now');
+          return _Fix(la, ln, math.max(math.sqrt(v2), 5.0), f.speed);
+        }
+      }
+    }
+  } catch (_) {}
+  await LocalDb.setMeta('kf', '${f.lat}|${f.lng}|${acc * acc}|$now');
+  return f;
+}
+
+/// BSSID (router id) of the Wi-Fi network the phone is connected to, or null.
+Future<String?> _currentBssid() async {
+  try {
+    final b = (await NetworkInfo().getWifiBSSID())?.trim().toLowerCase();
+    if (b == null || b.isEmpty || b == '02:00:00:00:00:00' || b == 'null') return null;
+    return b;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Rejects physically impossible jumps (GPS drift / multipath): a fix far from the last trusted
+/// one that would need more than ~60 m/s (216 km/h) is ignored. After 5 minutes any fix is accepted.
+Future<_Fix?> _sane(_Fix? f) async {
+  if (f == null) return null;
+  final now = DateTime.now().millisecondsSinceEpoch;
+  try {
+    final raw = await LocalDb.getMeta('trusted_fix');
+    final p = (raw ?? '').split('|');
+    if (p.length >= 4) {
+      final lat = double.tryParse(p[0]);
+      final lng = double.tryParse(p[1]);
+      final acc = double.tryParse(p[2]);
+      final ts = int.tryParse(p[3]);
+      if (lat != null && lng != null && acc != null && ts != null) {
+        final dt = (now - ts) / 1000.0;
+        if (dt > 0 && dt <= 300) {
+          final d = Geolocator.distanceBetween(lat, lng, f.lat, f.lng);
+          if (d > acc + f.acc + 60 * dt + 150) {
+            await LocalDb.setMeta('jump_rejected', '$now|${d.round()}|${dt.round()}');
+            return null;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  await LocalDb.setMeta('trusted_fix', '${f.lat}|${f.lng}|${f.acc}|$now');
+  return _smooth(f);
+}
+
+/// Dwell time: a change decided by GPS must be seen again after this long before it is recorded.
+const _dwellMs = 12000;
+
+/// Reconciles, and when a change is still waiting for confirmation (ENTERING / EXITING),
+/// waits a few seconds, takes a new fix and checks again.
+Future<void> _reconcileConfirmed({_Fix? fix, Map<String, String> hints = const {}}) async {
+  final again = await _reconcile(fix: fix, hints: hints);
+  if (again) {
+    await Future.delayed(const Duration(seconds: 14));
+    final f2 = await _currentFix();
+    await _reconcile(fix: f2, hints: hints);
+  }
 }
 
 /// The heart of detection. It decides, for EVERY place, whether the child is inside or outside,
@@ -35,9 +124,12 @@ Future<_Fix?> _currentFix({Location? hint}) async {
 ///      and in between (the boundary zone) nothing changes (hysteresis against GPS jitter).
 ///  - In the boundary zone, or without a reliable fix, the system's report decides.
 ///  - Because every place is re-evaluated each time, a missed event is repaired by the next one.
-Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async {
+Future<bool> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async {
   final owner = await LocalDb.owner();
-  if (owner == null) return;
+  if (owner == null) return false;
+  fix = await _sane(fix);
+  var needsRecheck = false;
+  final bssid = await _currentBssid();
   final places = await LocalDb.allPlaces();
   if (fix != null) {
     // Remembered so the parent can see where the child is now (uploaded by pushLastLocation)
@@ -56,6 +148,7 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     final f = fix;
     double? dist;
     bool? target; // true = inside, false = outside, null = undecided
+    var viaFix = false;
     if (f != null) {
       dist = Geolocator.distanceBetween(lat, lng, f.lat, f.lng);
       // Small places need a sharper fix: a 20 m place cannot be judged with a 90 m error.
@@ -64,8 +157,10 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
         final margin = math.max(40.0, f.acc);
         if (dist <= radius) {
           target = true;
+          viaFix = true;
         } else if (dist >= radius + margin) {
           target = false;
+          viaFix = true;
         }
       }
     }
@@ -73,6 +168,35 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
       final h = hints[id];
       if (h == 'ENTER') target = true;
       if (h == 'EXIT') target = false;
+    }
+
+    // Wi-Fi of the place: connected to its router = inside, whatever the GPS says.
+    final savedWifi = await LocalDb.getMeta('wifi_$id');
+    if (bssid != null && savedWifi != null && savedWifi.isNotEmpty && savedWifi == bssid) {
+      target = true;
+      viaFix = false;
+    }
+
+    // Dwell: a GPS-decided change is only recorded once it is seen again after _dwellMs
+    // (pending = ENTERING / EXITING). The pending mark expires after 10 minutes.
+    final pk = 'pend_$id';
+    if (viaFix && target != null && target != wasInside) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final p = ((await LocalDb.getMeta(pk)) ?? '').split('|');
+      int? first;
+      if (p.length == 2 && p[0] == (target ? '1' : '0')) first = int.tryParse(p[1]);
+      if (first == null || now - first > 600000) {
+        await LocalDb.setMeta(pk, '${target ? 1 : 0}|$now');
+        needsRecheck = true;
+        target = null;
+      } else if (now - first < _dwellMs) {
+        needsRecheck = true;
+        target = null;
+      } else {
+        await LocalDb.setMeta(pk, '');
+      }
+    } else if (viaFix && (await LocalDb.getMeta(pk) ?? '').isNotEmpty) {
+      await LocalDb.setMeta(pk, '');
     }
 
     bool? nowInside = wasInside;
@@ -87,6 +211,7 @@ Future<void> _reconcile({_Fix? fix, Map<String, String> hints = const {}}) async
     }
     await LocalDb.setInside(id, nowInside, dist, f?.acc);
   }
+  return needsRecheck;
 }
 
 /// Uploads unsynced events right away, even when the app is closed (if there is internet).
@@ -144,12 +269,25 @@ Future<void> geofenceTriggered(GeofenceCallbackParams params) async {
     hints[g.id] = type;
   }
   final fix = await _currentFix(hint: params.location);
-  await _reconcile(fix: fix, hints: hints);
+  await _reconcileConfirmed(fix: fix, hints: hints);
   await _backgroundSync();
 }
 
 class GeoService {
   static bool _busy = false;
+
+  /// Links the Wi-Fi network this phone is connected to with [placeId] (e.g. home / school).
+  static Future<String> bindWifi(String placeId) async {
+    final b = await _currentBssid();
+    if (b == null) return 'اتصل بشبكة الواي فاي الخاصة بالمكان أولاً (وتأكد أن الموقع شغال)';
+    await LocalDb.setMeta('wifi_$placeId', b);
+    return 'تم ربط شبكة الواي فاي بهذا المكان';
+  }
+
+  static Future<void> unbindWifi(String placeId) => LocalDb.setMeta('wifi_$placeId', '');
+
+  static Future<bool> hasWifi(String placeId) async =>
+      ((await LocalDb.getMeta('wifi_$placeId')) ?? '').isNotEmpty;
 
   /// Returns null if everything is fine, or a message explaining the problem.
   static Future<String?> ensurePermissions() async {
@@ -209,7 +347,7 @@ class GeoService {
     _busy = true;
     try {
       final fix = await _currentFix();
-      await _reconcile(fix: fix);
+      await _reconcileConfirmed(fix: fix);
     } catch (_) {}
     _busy = false;
   }
