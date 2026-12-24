@@ -91,7 +91,9 @@ Future<_Fix?> _sane(_Fix? f) async {
         final dt = (now - ts) / 1000.0;
         if (dt > 0 && dt <= 300) {
           final d = Geolocator.distanceBetween(lat, lng, f.lat, f.lng);
-          if (d > acc + f.acc + 60 * dt + 150) {
+          // A phone that reports "not moving" cannot have moved 100+ m in a few minutes: drift.
+          final still = f.speed != null && f.speed! < 0.5;
+          if (d > acc + f.acc + 60 * dt + 150 || (still && d > math.max(100.0, acc + f.acc + 50))) {
             await LocalDb.setMeta('jump_rejected', '$now|${d.round()}|${dt.round()}');
             return null;
           }
