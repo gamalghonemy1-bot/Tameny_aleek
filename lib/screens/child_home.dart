@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
+import '../services/bg_sync.dart';
 import '../services/geo_service.dart';
 import '../services/local_db.dart';
 import '../services/repo.dart';
@@ -29,7 +30,6 @@ class _ChildHomeState extends State<ChildHome> {
   String _sig = '';
   String? _syncError;
   String? _bg;
-  String? _trig;
   int _tick = 0;
   DateTime? _lastSos;
   List<Map<String, Object?>> _events = [];
@@ -93,12 +93,10 @@ class _ChildHomeState extends State<ChildHome> {
     try {
       final s = await LocalDb.placeStates();
       final b = await LocalDb.getMeta('bg_sync');
-      final t = await LocalDb.getMeta('last_trigger');
       if (mounted) {
         setState(() {
           _states = s;
           _bg = b;
-          _trig = t;
         });
       }
     } catch (_) {}
@@ -162,6 +160,7 @@ class _ChildHomeState extends State<ChildHome> {
       if (!force && _ok && sig == _sig) return;
       if (mounted) setState(() => _status = 'جاري تفعيل المتابعة...');
       final err = await GeoService.start(places, Repo.uid);
+      if (err == null) await BgSync.start();
       if (!mounted) return;
       setState(() {
         _ok = err == null;
@@ -198,6 +197,7 @@ class _ChildHomeState extends State<ChildHome> {
   }
 
   Future<void> _logout() async {
+    await BgSync.stop();
     await GeoService.stop();
     await Repo.logout();
   }
@@ -208,14 +208,6 @@ class _ChildHomeState extends State<ChildHome> {
     _lastSos = now;
     HapticFeedback.heavyImpact();
     Navigator.push(context, MaterialPageRoute(builder: (_) => const SosScreen()));
-  }
-
-  String _stamp(String? raw) {
-    if (raw == null || raw.isEmpty) return 'لم يحدث بعد';
-    final t = DateTime.tryParse(raw.split('|').first);
-    if (t == null) return 'لم يحدث بعد';
-    final kind = raw.contains('|') ? ' (${raw.split('|').last == 'ENTER' ? 'دخول' : 'خروج'})' : '';
-    return '${fmtDate(t)} ${fmtTime(t)}$kind';
   }
 
   String _bgText() {
@@ -322,7 +314,30 @@ class _ChildHomeState extends State<ChildHome> {
       dense: true,
       leading: Icon(Icons.place, color: color),
       title: Text('${s['name']}', style: const TextStyle(fontWeight: FontWeight.w600)),
-      subtitle: Text(detail, style: const TextStyle(fontSize: 11)),
+      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(detail, style: const TextStyle(fontSize: 11)),
+        FutureBuilder<bool>(
+          future: GeoService.hasWifi('${s['id']}'),
+          builder: (ctx, snap) {
+            final bound = snap.data == true;
+            return TextButton.icon(
+              style: TextButton.styleFrom(
+                  padding: EdgeInsets.zero, minimumSize: const Size(0, 28), alignment: Alignment.centerRight),
+              icon: Icon(bound ? Icons.wifi : Icons.wifi_find, size: 16),
+              label: Text(bound ? 'الواي فاي مربوط (اضغط للإلغاء)' : 'اربط واي فاي هذا المكان',
+                  style: const TextStyle(fontSize: 11)),
+              onPressed: () async {
+                final id = '${s['id']}';
+                final msg = bound ? 'تم إلغاء الربط' : await GeoService.bindWifi(id);
+                if (bound) await GeoService.unbindWifi(id);
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+                setState(() {});
+              },
+            );
+          },
+        ),
+      ]),
       trailing: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
         decoration:
@@ -364,11 +379,9 @@ class _ChildHomeState extends State<ChildHome> {
             ),
           const SizedBox(height: 4),
           Text(_bgText(), style: const TextStyle(color: Colors.white60, fontSize: 11)),
-          Text('آخر استيقاظ من النظام: ${_stamp(_trig)}',
-              style: const TextStyle(color: Colors.white60, fontSize: 11)),
           const SizedBox(height: 4),
           const Text(
-              'ولي أمرك يتابع وصولك ومغادرتك للأماكن، ويرى آخر موقع معروف لك لكي يطمئن عليك.',
+              'ولي أمرك يتابع وصولك ومغادرتك للأماكن المحددة فقط، ولا يرى موقعك في أي وقت آخر.',
               style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.5)),
           const SizedBox(height: 14),
           Wrap(spacing: 8, runSpacing: 8, children: [
