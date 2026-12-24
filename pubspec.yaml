@@ -23,6 +23,7 @@ dependencies:
   url_launcher: ^6.3.0
   workmanager: ^0.9.0
   network_info_plus: ^6.0.0
+  sensors_plus: ^6.0.0
 flutter:
   uses-material-design: true
   assets:
