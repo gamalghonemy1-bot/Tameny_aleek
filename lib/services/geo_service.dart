@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui';
 import 'package:flutter/widgets.dart';
@@ -20,13 +21,28 @@ class _Fix {
 
 /// Current position: a fresh GPS reading, or the location the system reported with the event.
 Future<_Fix?> _currentFix({Location? hint}) async {
+  final now = DateTime.now().millisecondsSinceEpoch;
   try {
+    // Android uses the fused provider (GPS + Wi-Fi + cell towers) when Google Play services exist.
     final p = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
             accuracy: LocationAccuracy.best, timeLimit: Duration(seconds: 12)));
+    await LocalDb.setMeta('fix_info', '$now|${p.accuracy}|gps');
     return _Fix(p.latitude, p.longitude, p.accuracy, p.speed >= 0 ? p.speed : null);
   } catch (_) {}
-  if (hint != null) return _Fix(hint.latitude, hint.longitude, 80);
+  // Weak signal / no fresh GPS: use the system's last known position if it is recent.
+  try {
+    final l = await Geolocator.getLastKnownPosition();
+    if (l != null && now - l.timestamp.millisecondsSinceEpoch < 300000 && l.accuracy <= 100) {
+      await LocalDb.setMeta('fix_info', '$now|${l.accuracy}|last');
+      return _Fix(l.latitude, l.longitude, l.accuracy, l.speed >= 0 ? l.speed : null);
+    }
+  } catch (_) {}
+  if (hint != null) {
+    await LocalDb.setMeta('fix_info', '$now|80|hint');
+    return _Fix(hint.latitude, hint.longitude, 80);
+  }
+  await LocalDb.setMeta('fix_info', '$now|-1|none');
   return null;
 }
 
@@ -277,6 +293,16 @@ Future<void> geofenceTriggered(GeofenceCallbackParams params) async {
 
 class GeoService {
   static bool _busy = false;
+
+  /// True when the phone really reaches the internet (a DNS lookup, 3 s limit).
+  static Future<bool> isOnline() async {
+    try {
+      final r = await InternetAddress.lookup('www.google.com').timeout(const Duration(seconds: 3));
+      return r.isNotEmpty && r.first.rawAddress.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
 
   /// Links the Wi-Fi network this phone is connected to with [placeId] (e.g. home / school).
   static Future<String> bindWifi(String placeId) async {
