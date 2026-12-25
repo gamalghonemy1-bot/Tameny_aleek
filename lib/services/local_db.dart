@@ -145,24 +145,28 @@ class LocalDb {
     final o = await owner();
     if (o == null) return false;
     final d = await db;
-    final last = await d.query('events',
-        where: 'owner = ? and place_id = ?',
-        whereArgs: [o, placeId],
-        orderBy: 'at desc',
-        limit: 1);
-    if (last.isNotEmpty && last.first['type'] == type) return false;
-    await d.insert('events', {
-      'id': newUuid(),
-      'owner': o,
-      'place_id': placeId,
-      'place_name': placeName,
-      'type': type,
-      'lat': lat,
-      'lng': lng,
-      'at': DateTime.now().toIso8601String(),
-      'synced': 0,
+    // Check and insert in ONE transaction: two callers (app timer + background geofence)
+    // reaching this at the same moment can no longer both record the same arrival/departure.
+    return d.transaction<bool>((txn) async {
+      final last = await txn.query('events',
+          where: 'owner = ? and place_id = ?',
+          whereArgs: [o, placeId],
+          orderBy: 'at desc',
+          limit: 1);
+      if (last.isNotEmpty && last.first['type'] == type) return false;
+      await txn.insert('events', {
+        'id': newUuid(),
+        'owner': o,
+        'place_id': placeId,
+        'place_name': placeName,
+        'type': type,
+        'lat': lat,
+        'lng': lng,
+        'at': DateTime.now().toIso8601String(),
+        'synced': 0,
+      });
+      return true;
     });
-    return true;
   }
 
   static Future<List<Map<String, Object?>>> events(String owner, {int limit = 30}) async =>
